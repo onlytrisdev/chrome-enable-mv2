@@ -89,13 +89,28 @@ internal static class Program
             return 2;
         }
 
-        ChromeDebugLauncher.EnsureChromeIsNotRunning(installation);
+        BrowserInstanceHelper.KillBackgroundTailsIfNoWindow(installation);
         var profileRepair = ChromeProfileRepair.RepairBeforeLaunch(installation, chromeArguments);
         var result = ChromeDebugLauncher.Launch(
             installation,
             report.Target,
             chromeArguments,
             TimeSpan.FromSeconds(timeoutSeconds));
+        BrowserInstanceHelper.WatchAndPatchAllBrowserProcesses(
+            installation,
+            report.Target,
+            result.ModulePath,
+            TimeSpan.FromSeconds(3.5));
+
+        try
+        {
+            using var launchedProcess = System.Diagnostics.Process.GetProcessById(checked((int)result.ProcessId));
+            _ = ChromeDebugLauncher.PatchExistingChromeProcesses(report.Target, launchedProcess, result.ModulePath);
+        }
+        catch (ArgumentException)
+        {
+            // The process has already ceded control and has terminated.
+        }
 
         if (json)
         {
@@ -110,18 +125,18 @@ internal static class Program
                 Console.WriteLine(
                     $"Re-enabled {profileRepair.ExtensionsReEnabled} persisted MV2 extension(s) in " +
                     $"{profileRepair.ProfilesChanged} profile(s).");
-                Console.WriteLine($"  Profiles:        {string.Join(", ", profileRepair.ChangedProfiles)}");
+                Console.WriteLine($"  Profiles: {string.Join(", ", profileRepair.ChangedProfiles)}");
                 foreach (var backup in profileRepair.BackupFiles)
                 {
-                    Console.WriteLine($"  Profile backup:  {backup}");
+                    Console.WriteLine($"  Profile backup: {backup}");
                 }
             }
 
             Console.WriteLine("Chrome launched with the MV2 gate patched in memory.");
-            Console.WriteLine($"  PID:            {result.ProcessId}");
-            Console.WriteLine($"  Module:         {result.ModulePath}");
+            Console.WriteLine($"  PID: {result.ProcessId}");
+            Console.WriteLine($"  Module: {result.ModulePath}");
             Console.WriteLine($"  Remote address: {result.RemoteAddress}");
-            Console.WriteLine($"  Byte:           0x{result.OriginalByte:X2} -> 0x{result.ReplacementByte:X2}");
+            Console.WriteLine($"  Byte: 0x{result.OriginalByte:X2} -> 0x{result.ReplacementByte:X2}");
             Console.WriteLine("  On-disk chrome.dll was not modified.");
         }
 

@@ -5,14 +5,19 @@ using System.Text.Json;
 
 namespace Mv2Enabler;
 
-internal sealed record DevToolsTarget(string? Id, string? Type, string? Title, string? Url, string? WebSocketDebuggerUrl);
+internal sealed record DevToolsTarget(
+    string? Id,
+    string? Type,
+    string? Title,
+    string? Url,
+    string? WebSocketDebuggerUrl);
 
 internal static class ChromeDevTools
 {
     public static int WaitForPort(string profilePath, Process process, TimeSpan timeout)
     {
         var activePortFile = Path.Combine(profilePath, "DevToolsActivePort");
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var stopwatch = Stopwatch.StartNew();
         while (stopwatch.Elapsed < timeout)
         {
             if (process.HasExited)
@@ -24,7 +29,11 @@ internal static class ChromeDevTools
             {
                 try
                 {
-                    using var stream = new FileStream(activePortFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var stream = new FileStream(
+                        activePortFile,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete);
                     using var reader = new StreamReader(stream);
                     var firstLine = reader.ReadLine();
                     if (int.TryParse(firstLine, out var port))
@@ -48,66 +57,88 @@ internal static class ChromeDevTools
     {
         using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
         var json = client.GetStringAsync($"http://127.0.0.1:{port}/json/list").GetAwaiter().GetResult();
-        return JsonSerializer.Deserialize<List<DevToolsTarget>>(json, new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true
-        }) ?? [];
+        return JsonSerializer.Deserialize<List<DevToolsTarget>>(
+            json,
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
     }
 
-    public static void TriggerLoadUnpacked(string webSocketDebuggerUrl)
+    public static string CreateTarget(int port, string url)
     {
-        const string expression = "new Promise((resolve, reject) => {" +
-                                  "let attempts = 0;" +
-                                  "const open = () => {" +
-                                  "const manager = document.querySelector('extensions-manager');" +
-                                  "const toolbar = manager?.shadowRoot?.querySelector('extensions-toolbar')?.shadowRoot;" +
-                                  "const developerMode = toolbar?.querySelector('#devMode');" +
-                                  "const loadUnpacked = toolbar?.querySelector('#loadUnpacked');" +
-                                  "if (developerMode && loadUnpacked) {" +
-                                  "if (!developerMode.checked) developerMode.click();" +
-                                  "setTimeout(() => { loadUnpacked.click(); resolve('load-unpacked-clicked'); }, 500);" +
-                                  "} else if (++attempts < 50) { setTimeout(open, 100); }" +
-                                  "else { reject(new Error('extensions toolbar was not ready')); }" +
-                                  "}; open();" +
-                                  "})";
-        _ = SendCommand(webSocketDebuggerUrl, "Runtime.evaluate", new
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        var versionJson = client.GetStringAsync($"http://127.0.0.1:{port}/json/version")
+            .GetAwaiter()
+            .GetResult();
+        using var version = JsonDocument.Parse(versionJson);
+        if (!version.RootElement.TryGetProperty("webSocketDebuggerUrl", out var webSocketUrl))
         {
-            expression,
-            awaitPromise = true,
-            returnByValue = true
-        });
+            throw new InvalidOperationException("DevTools browser WebSocket URL was not published.");
+        }
+
+        var response = SendCommand(
+            webSocketUrl.GetString()!,
+            "Target.createTarget",
+            new { url },
+            targetContext: "browser");
+        if (!response.TryGetProperty("result", out var result) ||
+            !result.TryGetProperty("targetId", out var targetId))
+        {
+            throw new InvalidOperationException($"DevTools did not return a target ID for '{url}'.");
+        }
+
+        return targetId.GetString() ?? throw new InvalidOperationException("DevTools returned an empty target ID.");
     }
 
     public static void Navigate(string webSocketDebuggerUrl, string url)
     {
-        _ = SendCommand(webSocketDebuggerUrl, "Page.navigate", new { url });
+        _ = SendCommand(webSocketDebuggerUrl, "Page.navigate", new { url }, targetContext: url);
     }
 
-    public static JsonElement Evaluate(string webSocketDebuggerUrl, string expression)
+    public static JsonElement EvaluateOnExtensionTarget(DevToolsTarget target, string expression)
     {
-        return SendCommand(webSocketDebuggerUrl, "Runtime.evaluate", new
+        if (target.Url is null ||
+            !target.Url.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase))
         {
-            expression,
-            awaitPromise = true,
-            returnByValue = true
-        });
+            throw new InvalidOperationException(
+                $"Refusing Runtime.evaluate on non-extension target '{target.Url ?? "<null>"}'.");
+        }
+
+        if (string.IsNullOrWhiteSpace(target.WebSocketDebuggerUrl))
+        {
+            throw new InvalidOperationException(
+                $"Extension target '{target.Url}' did not expose a WebSocket debugger URL.");
+        }
+
+        return Evaluate(target.WebSocketDebuggerUrl, expression, target.Url);
     }
 
-    private static JsonElement SendCommand(string webSocketDebuggerUrl, string method, object parameters)
+    public static JsonElement Evaluate(
+        string webSocketDebuggerUrl,
+        string expression,
+        string? targetContext = null)
+    {
+        return SendCommand(
+            webSocketDebuggerUrl,
+            "Runtime.evaluate",
+            new { expression, awaitPromise = true, returnByValue = true },
+            targetContext);
+    }
+
+    private static JsonElement SendCommand(
+        string webSocketDebuggerUrl,
+        string method,
+        object parameters,
+        string? targetContext = null)
     {
         using var socket = new ClientWebSocket();
         socket.ConnectAsync(new Uri(webSocketDebuggerUrl), CancellationToken.None).GetAwaiter().GetResult();
-        var request = JsonSerializer.Serialize(new
-        {
-            id = 1,
-            method,
-            @params = parameters
-        });
+        var request = JsonSerializer.Serialize(new { id = 1, method, @params = parameters });
         var requestBytes = Encoding.UTF8.GetBytes(request);
         socket.SendAsync(requestBytes, WebSocketMessageType.Text, true, CancellationToken.None).GetAwaiter().GetResult();
 
         var buffer = new byte[16 * 1024];
         using var response = new MemoryStream();
+        var contextSuffix = string.IsNullOrWhiteSpace(targetContext) ? string.Empty : $" (target: {targetContext})";
+
         while (true)
         {
             var received = socket.ReceiveAsync(buffer, CancellationToken.None).GetAwaiter().GetResult();
@@ -122,13 +153,14 @@ internal static class ChromeDevTools
             {
                 if (document.RootElement.TryGetProperty("error", out var error))
                 {
-                    throw new InvalidOperationException($"DevTools Runtime.evaluate failed: {error}");
+                    throw new InvalidOperationException($"DevTools {method} failed{contextSuffix}: {error}");
                 }
 
                 if (document.RootElement.TryGetProperty("result", out var result) &&
                     result.TryGetProperty("exceptionDetails", out var exceptionDetails))
                 {
-                    throw new InvalidOperationException($"DevTools command raised an exception: {exceptionDetails}");
+                    throw new InvalidOperationException(
+                        $"DevTools {method} raised an exception{contextSuffix}: {exceptionDetails}");
                 }
 
                 return document.RootElement.Clone();

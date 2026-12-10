@@ -221,72 +221,119 @@ internal static class ChromeDebugLauncher
         }
     }
 
-    public static IReadOnlyList<int> PatchExistingChromeProcesses(PatchTarget target, Process ownedBrowser, string modulePath)
+    public static IReadOnlyList<int> PatchExistingChromeProcesses(
+    PatchTarget target,
+    Process ownedBrowser,
+    string modulePath)
     {
         var patched = new List<int>();
+        var edits = GetEdits(target);
+
         using var owned = ChromeProcessScope.CaptureOwnedTree(ownedBrowser);
+
         foreach (var process in owned.Processes)
         {
-            ProcessModule? module = null;
             try
             {
-                module = process.Modules.Cast<ProcessModule>().FirstOrDefault(item =>
-                    string.Equals(item.ModuleName, "chrome.dll", StringComparison.OrdinalIgnoreCase));
-            }
-            catch (System.ComponentModel.Win32Exception)
-            {
-                continue;
-            }
+                var module = process.Modules
+                    .Cast<ProcessModule>()
+                    .FirstOrDefault(item =>
+                        string.Equals(
+                            item.ModuleName,
+                            Path.GetFileName(modulePath),
+                            StringComparison.OrdinalIgnoreCase));
 
-            if (module is null || ChromeProcessScope.ClassifyExecutable(modulePath, module.FileName) != ExecutableMatch.Selected)
-            {
-                continue;
-            }
-
-            var handle = NativeMethods.OpenProcess(
-                NativeMethods.ProcessVmRead | NativeMethods.ProcessVmWrite | NativeMethods.ProcessVmOperation,
-                false,
-                checked((uint)process.Id));
-            if (handle == IntPtr.Zero)
-            {
-                continue;
-            }
-
-            try
-            {
-                var allPatched = true;
-                foreach (var edit in GetEdits(target))
+                if (module is null ||
+                    ChromeProcessScope.ClassifyExecutable(
+                        modulePath,
+                        module.FileName) != ExecutableMatch.Selected)
                 {
-                    var address = new IntPtr(checked(module.BaseAddress.ToInt64() + edit.PatchRva));
-                    var current = new byte[1];
-                    if (!NativeMethods.ReadProcessMemory(handle, address, current, 1, out var read) || read != 1)
+                    continue;
+                }
+
+                var handle = NativeMethods.OpenProcess(
+                    NativeMethods.ProcessVmRead |
+                    NativeMethods.ProcessVmWrite |
+                    NativeMethods.ProcessVmOperation,
+                    false,
+                    checked((uint)process.Id));
+
+                if (handle == IntPtr.Zero)
+                    continue;
+
+                try
+                {
+                    var observed = new List<(IntPtr Address, byte Value, PatchEdit Edit)>();
+                    var compatible = true;
+
+                    // First, we check ALL the bytes. We don't change anything
+                    // until we're sure that the entire set matches the plan.
+                    foreach (var edit in edits)
                     {
-                        allPatched = false;
-                        break;
+                        var address = new IntPtr(
+                            checked(module.BaseAddress.ToInt64() + edit.PatchRva));
+
+                        var current = new byte[1];
+
+                        if (!NativeMethods.ReadProcessMemory(
+                            handle, address, current, 1, out var read) ||
+                            read != 1 ||
+                            (current[0] != edit.ExpectedByte &&
+                             current[0] != edit.ReplacementByte))
+                        {
+                            compatible = false;
+                            break;
+                        }
+
+                        observed.Add((address, current[0], edit));
                     }
 
-                    if (current[0] == edit.ReplacementByte)
-                    {
+                    if (!compatible)
                         continue;
-                    }
 
-                    if (current[0] != edit.ExpectedByte)
+                    // Now the entire set has been checked.
+                    // We'll apply only the missing changes.
+                    foreach (var item in observed)
                     {
-                        allPatched = false;
-                        break;
+                        if (item.Value == item.Edit.ExpectedByte)
+                        {
+                            WriteVerifiedByte(
+                                handle,
+                                item.Address,
+                                item.Edit.ExpectedByte,
+                                item.Edit.ReplacementByte);
+                        }
                     }
 
-                    WriteVerifiedByte(handle, address, edit.ExpectedByte, edit.ReplacementByte);
-                }
+                    // We check the entire set again.
+                    var allPatched = true;
 
-                if (allPatched)
+                    foreach (var item in observed)
+                    {
+                        var verification = new byte[1];
+
+                        if (!NativeMethods.ReadProcessMemory(
+                            handle, item.Address, verification, 1, out var read) ||
+                            read != 1 ||
+                            verification[0] != item.Edit.ReplacementByte)
+                        {
+                            allPatched = false;
+                            break;
+                        }
+                    }
+
+                    if (allPatched)
+                        patched.Add(process.Id);
+                }
+                finally
                 {
-                    patched.Add(process.Id);
+                    _ = NativeMethods.CloseHandle(handle);
                 }
             }
-            finally
+            catch (Exception error) when (
+                ChromeProcessScope.IsInspectionFailure(error))
             {
-                _ = NativeMethods.CloseHandle(handle);
+                // A process that could not be verified is not considered patched.
             }
         }
 

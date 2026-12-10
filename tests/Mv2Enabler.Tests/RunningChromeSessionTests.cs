@@ -127,4 +127,30 @@ public sealed class RunningChromeSessionTests
         Assert.True(options.ShowUi);
         Assert.Equal(["--auto-launch"], options.ChromeArguments);
     }
+
+    [Fact]
+    public void LauncherArgumentsPreserveSelectedBrowserExecutable()
+    {
+        var executable =
+            @"C:\Program Files\Yandex\YandexBrowser\Application\browser.exe";
+
+        var options = LauncherArguments.Parse(
+        [
+            "--auto-launch",
+        "--browser-executable",
+        executable,
+        "https://example.com"
+        ]);
+
+        Assert.True(options.AutoLaunch);
+        Assert.False(options.ShowUi);
+
+        Assert.Equal(
+            Path.GetFullPath(executable),
+            options.BrowserExecutablePath);
+
+        Assert.Equal(
+            ["https://example.com"],
+            options.ChromeArguments);
+    }
 }

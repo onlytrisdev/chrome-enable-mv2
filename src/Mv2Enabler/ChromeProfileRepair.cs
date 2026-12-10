@@ -28,10 +28,34 @@ internal static class ChromeProfileRepair
     };
 
     public static ProfileRepairResult RepairBeforeLaunch(
-        ChromeInstallation installation,
-        IReadOnlyList<string> chromeArguments)
+    ChromeInstallation installation,
+    IReadOnlyList<string> chromeArguments)
     {
-        var userDataDirectory = ResolveUserDataDirectory(chromeArguments);
+        var userDataDirectory = ResolveUserDataDirectory(
+     chromeArguments,
+     installation);
+
+        // Profile repair is currently supported only by providers
+        // with a verified preference MAC implementation.
+        if (!installation.Provider.SupportsProfileRepair)
+        {
+            return new ProfileRepairResult(
+                userDataDirectory,
+                0,
+                0,
+                0,
+                [],
+                []);
+        }
+
+        var registryRootPath = installation.Provider.PreferenceMacsRegistryPath;
+
+        if (string.IsNullOrWhiteSpace(registryRootPath))
+        {
+            throw new InvalidOperationException(
+                $"Browser provider '{installation.Provider.Id}' does not define " +
+                "a PreferenceMACs registry path.");
+        }
         if (!Directory.Exists(userDataDirectory))
         {
             return new ProfileRepairResult(userDataDirectory, 0, 0, 0, [], []);
@@ -71,6 +95,16 @@ internal static class ChromeProfileRepair
             "resources.pak");
         var seed = DiscoverPreferenceHashSeed(resourcesPath, machineId, documents.Select(item => item.Root));
 
+        foreach (var document in documents)
+        {
+            VerifyExternalRegistryMacs(
+                registryRootPath,
+                Path.GetFileName(document.ProfileDirectory),
+                document.Root,
+                document.AffectedIds,
+                machineId);
+        }
+
         var changedProfiles = new List<string>();
         var backupFiles = new List<string>();
         var changedExtensionCount = 0;
@@ -89,7 +123,12 @@ internal static class ChromeProfileRepair
             }
 
             WriteJsonAtomically(document.SecurePreferencesPath, document.Root);
-            UpdateExternalRegistryMacs(Path.GetFileName(document.ProfileDirectory), document.Root, changedIds, machineId);
+            UpdateExternalRegistryMacs(
+    registryRootPath,
+    Path.GetFileName(document.ProfileDirectory),
+    document.Root,
+    changedIds,
+    machineId);
             changedProfiles.Add(Path.GetFileName(document.ProfileDirectory));
             backupFiles.Add(backupPath);
             changedExtensionCount += changedIds.Count;
@@ -330,6 +369,29 @@ internal static class ChromeProfileRepair
             throw new InvalidDataException("No protected extension entry was available to verify Chrome's preference hash seed.");
         }
 
+        // Chromium initializes the preference hash seed as an empty string
+        // in builds without GOOGLE_CHROME_BRANDING.
+        // Accept an empty seed only when it verifies against an existing
+        // protected Secure Preferences MAC.
+        var emptySeed = Array.Empty<byte>();
+
+        foreach (var sample in samples)
+        {
+            var computedMac = ComputeMac(
+                emptySeed,
+                machineId,
+                sample.Path,
+                sample.Value);
+
+            if (string.Equals(
+                computedMac,
+                sample.ExpectedMac,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return emptySeed;
+            }
+        }
+
         var pack = File.ReadAllBytes(resourcesPath);
         if (pack.Length < 12 || BinaryPrimitives.ReadUInt32LittleEndian(pack) != 5)
         {
@@ -375,31 +437,116 @@ internal static class ChromeProfileRepair
         throw new InvalidDataException("Chrome's preference hash seed could not be verified against the current profile; no profile file was changed.");
     }
 
+    private static void VerifyExternalRegistryMacs(
+    string registryRootPath,
+    string profileName,
+    JsonObject root,
+    IReadOnlyList<string> affectedIds,
+    string machineId)
+    {
+        var registryKeyPath =
+            $@"{registryRootPath}\PreferenceMACs\{profileName}\extensions.settings";
+
+        using var key = Registry.CurrentUser.OpenSubKey(
+            registryKeyPath,
+            writable: false);
+
+        if (key is null)
+        {
+            throw new InvalidDataException(
+                $"PreferenceMACs registry key was not found: {registryKeyPath}");
+        }
+
+        var settings = root["extensions"]?["settings"] as JsonObject
+            ?? throw new InvalidDataException(
+                "Secure Preferences has no extensions.settings object.");
+
+        var registrySeed = Encoding.UTF8.GetBytes(RegistryValidationSeed);
+
+        foreach (var id in affectedIds)
+        {
+            if (settings[id] is not JsonObject extension)
+            {
+                throw new InvalidDataException(
+                    $"Extension settings entry is missing: {id}");
+            }
+
+            if (key.GetValue(id) is not string storedMac ||
+                string.IsNullOrWhiteSpace(storedMac))
+            {
+                throw new InvalidDataException(
+                    $"Registry MAC is missing for extension {id}: {registryKeyPath}");
+            }
+
+            var expectedMac = ComputeMac(
+                registrySeed,
+                machineId,
+                $"extensions.settings.{id}",
+                extension);
+
+            if (!string.Equals(
+                expectedMac,
+                storedMac,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException(
+                    $"Existing registry MAC verification failed for extension {id}. " +
+                    "No profile files have been modified.");
+            }
+        }
+    }
+
     private static void UpdateExternalRegistryMacs(
-        string profileName,
-        JsonObject root,
-        IReadOnlyList<string> changedIds,
-        string machineId)
+    string registryRootPath,
+    string profileName,
+    JsonObject root,
+    IReadOnlyList<string> changedIds,
+    string machineId)
     {
         if (root["extensions"]?["settings"] is not JsonObject settings)
         {
             return;
         }
 
+        var registryKeyPath =
+            $@"{registryRootPath}\PreferenceMACs\{profileName}\extensions.settings";
+
         using var key = Registry.CurrentUser.CreateSubKey(
-            $@"Software\Google\Chrome\PreferenceMACs\{profileName}\extensions.settings",
-            writable: true);
+            registryKeyPath,
+            writable: true)
+            ?? throw new InvalidOperationException(
+                $"Cannot open registry key for writing: {registryKeyPath}");
+
         var registrySeed = Encoding.UTF8.GetBytes(RegistryValidationSeed);
+
         foreach (var id in changedIds)
         {
-            if (settings[id] is JsonNode extension)
+            if (settings[id] is not JsonNode extension)
             {
-                key.SetValue(
-                    id,
-                    ComputeMac(registrySeed, machineId, $"extensions.settings.{id}", extension),
-                    RegistryValueKind.String);
+                continue;
+            }
+
+            var mac = ComputeMac(
+                registrySeed,
+                machineId,
+                $"extensions.settings.{id}",
+                extension);
+
+            key.SetValue(id, mac, RegistryValueKind.String);
+
+            var storedMac = key.GetValue(id) as string;
+
+            if (!string.Equals(
+                mac,
+                storedMac,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException(
+                    $"Registry MAC read-back verification failed for extension {id}.");
             }
         }
+
+        key.Flush();
     }
 
     private static void WriteJsonAtomically(string path, JsonObject root)
@@ -419,7 +566,9 @@ internal static class ChromeProfileRepair
         }
     }
 
-    private static string ResolveUserDataDirectory(IReadOnlyList<string> chromeArguments)
+    private static string ResolveUserDataDirectory(
+    IReadOnlyList<string> chromeArguments,
+    ChromeInstallation installation)
     {
         for (var index = 0; index < chromeArguments.Count; index++)
         {
@@ -436,11 +585,8 @@ internal static class ChromeProfileRepair
             }
         }
 
-        return Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Google",
-            "Chrome",
-            "User Data");
+        return installation.Provider.GetDefaultUserDataDirectory(
+    installation.ExecutablePath);
     }
 
     private static string GetMachineId()
