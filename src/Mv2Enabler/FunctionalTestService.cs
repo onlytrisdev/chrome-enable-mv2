@@ -84,26 +84,36 @@ internal static class FunctionalTestService
                 {
                     devToolsStarted = true;
                     using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-                    var json = client.GetStringAsync($"http://127.0.0.1:{port}/json/list").GetAwaiter().GetResult();
-                    using var document = JsonDocument.Parse(json);
-                    var targets = document.RootElement.EnumerateArray()
-                        .Select(item => new
+
+                    var pollDeadline = Stopwatch.StartNew();
+                    while (pollDeadline.Elapsed < TimeSpan.FromSeconds(8) && extensionTargetUrl is null)
+                    {
+                        var json = client.GetStringAsync($"http://127.0.0.1:{port}/json/list").GetAwaiter().GetResult();
+                        using var document = JsonDocument.Parse(json);
+                        var targets = document.RootElement.EnumerateArray()
+                            .Select(item => new
+                            {
+                                Title = item.TryGetProperty("title", out var title) ? title.GetString() : null,
+                                Url = item.TryGetProperty("url", out var url) ? url.GetString() : null
+                            })
+                            .ToList();
+                        discoveredExtensionTargets.Clear();
+                        discoveredExtensionTargets.AddRange(targets
+                            .Where(item => item.Url?.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase) == true)
+                            .Select(item => $"{item.Title ?? "(no title)"} | {item.Url}"));
+                        var extensionTarget = targets
+                            .FirstOrDefault(item => item.Url is not null &&
+                                Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) &&
+                               string.Equals(uri.Scheme, "chrome-extension", StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(uri.Host, expectedExtensionId, StringComparison.OrdinalIgnoreCase));
+                        extensionTargetTitle = extensionTarget?.Title;
+                        extensionTargetUrl = extensionTarget?.Url;
+                        if (extensionTargetUrl is null)
                         {
-                            Title = item.TryGetProperty("title", out var title) ? title.GetString() : null,
-                            Url = item.TryGetProperty("url", out var url) ? url.GetString() : null
-                        })
-                        .ToList();
-                    discoveredExtensionTargets.AddRange(targets
-                        .Where(item => item.Url?.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase) == true)
-                        .Select(item => $"{item.Title ?? "(no title)"} | {item.Url}"));
-                    var extensionTarget = targets
-                        .FirstOrDefault(item =>
-                            item.Url is not null &&
-                            Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) &&
-                            string.Equals(uri.Scheme, "chrome-extension", StringComparison.OrdinalIgnoreCase) &&
-                            string.Equals(uri.Host, expectedExtensionId, StringComparison.OrdinalIgnoreCase));
-                    extensionTargetTitle = extensionTarget?.Title;
-                    extensionTargetUrl = extensionTarget?.Url;
+                            Thread.Sleep(200);
+                        }
+                    }
+
                 }
             }
         }

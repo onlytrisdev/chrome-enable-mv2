@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Mv2Enabler;
 
@@ -21,6 +23,14 @@ internal sealed record UiFunctionalTestResult(
 
 internal static class UiFunctionalTestService
 {
+    private static readonly string[] ExtensionTargetTypes =
+    [
+        "background_page",
+        "page",
+        "service_worker",
+        "worker"
+    ];
+
     public static UiFunctionalTestResult Run(
         ChromeInstallation installation,
         PatchTarget target,
@@ -54,6 +64,8 @@ internal static class UiFunctionalTestService
         var extensionManagerState = string.Empty;
         var extensionsPageText = string.Empty;
         var removed = false;
+        var extensionsPageUrl = installation.Provider.ExtensionsPageUrl;
+
         try
         {
             launch = ChromeDebugLauncher.Launch(
@@ -62,45 +74,37 @@ internal static class UiFunctionalTestService
                 [
                     "--no-first-run",
                     "--no-default-browser-check",
+                    "--lang=en-US",
+                    "--force-renderer-accessibility",
                     "--remote-debugging-port=0",
                     $"--user-data-dir={profilePath}",
-                    "chrome://extensions/"
+                    extensionsPageUrl
                 ],
                 timeout);
-
             browser = Process.GetProcessById(checked((int)launch.ProcessId));
             var port = ChromeDevTools.WaitForPort(profilePath, browser, TimeSpan.FromSeconds(10));
-            DevToolsTarget? extensionsPage = null;
-            var lastTargets = ChromeDevTools.GetTargets(port);
-            var initialPage = lastTargets.FirstOrDefault(item =>
-                string.Equals(item.Type, "page", StringComparison.OrdinalIgnoreCase) &&
-                item.WebSocketDebuggerUrl is not null);
-            if (initialPage?.WebSocketDebuggerUrl is not null)
+
+            var extensionsPage = WaitForExtensionsPageTarget(port, extensionsPageUrl, TimeSpan.FromSeconds(8));
+            if (extensionsPage is null)
             {
-                ChromeDevTools.Navigate(initialPage.WebSocketDebuggerUrl, "chrome://extensions/");
+                _ = ChromeDevTools.CreateTarget(port, extensionsPageUrl);
+                extensionsPage = WaitForExtensionsPageTarget(port, extensionsPageUrl, TimeSpan.FromSeconds(8));
             }
 
-            var pageDeadline = Stopwatch.StartNew();
-            while (pageDeadline.Elapsed < TimeSpan.FromSeconds(10) && extensionsPage is null)
+            if (extensionsPage is null)
             {
-                lastTargets = ChromeDevTools.GetTargets(port);
-                extensionsPage = lastTargets
-                    .FirstOrDefault(item => item.Url?.StartsWith("chrome://extensions", StringComparison.OrdinalIgnoreCase) == true);
-                if (extensionsPage is null)
-                {
-                    Thread.Sleep(100);
-                }
+                var discovered = string.Join(
+                    ", ",
+                    ChromeDevTools.GetTargets(port).Select(item => $"{item.Type}:{item.Url}"));
+                throw new InvalidOperationException(
+                    $"The extensions WebUI DevTools target ({extensionsPageUrl}) was not found. Targets: {discovered}");
             }
 
-            if (extensionsPage?.WebSocketDebuggerUrl is null)
-            {
-                var discovered = string.Join(", ", lastTargets.Select(item => $"{item.Type}:{item.Url}"));
-                throw new InvalidOperationException($"The chrome://extensions DevTools target was not found. Targets: {discovered}");
-            }
-
-            ChromeDevTools.TriggerLoadUnpacked(extensionsPage.WebSocketDebuggerUrl);
             livePatchByte = ChromeDebugLauncher.ReadRemoteByte(launch.ProcessId, launch.RemoteAddressValue);
             patchedChromeProcessIds = ChromeDebugLauncher.PatchExistingChromeProcesses(target, browser, launch.ModulePath);
+
+            WindowsExtensionsPageAutomator.TriggerLoadUnpacked(browser, TimeSpan.FromSeconds(10));
+
             var dialog = WindowsFolderDialog.WaitForDialog(launch.ProcessId, TimeSpan.FromSeconds(8));
             if (dialog == IntPtr.Zero)
             {
@@ -110,35 +114,26 @@ internal static class UiFunctionalTestService
             dialogTitle = WindowsFolderDialog.GetTitle(dialog);
             folderDialogClosed = WindowsFolderDialog.SelectFolder(dialog, extensionPath);
             if (!folderDialogClosed)
-                throw new InvalidOperationException($"The folder dialog did not accept the exact test-extension directory: {extensionPath}");
-
-            Thread.Sleep(1500);
-            var extensionInfoResponse = ChromeDevTools.Evaluate(
-                extensionsPage.WebSocketDebuggerUrl,
-                "new Promise(resolve => chrome.developerPrivate.getExtensionsInfo({includeDisabled:true,includeTerminated:true}, items => resolve(items.map(item => ({id:item.id,name:item.name,state:item.state,disableReasons:item.disableReasons,runtimeErrorCount:item.runtimeErrors?.length || 0,manifestErrorCount:item.manifestErrors?.length || 0})))));"
-            );
-            extensionManagerState = extensionInfoResponse.GetRawText();
-            var pageTextResponse = ChromeDevTools.Evaluate(
-                extensionsPage.WebSocketDebuggerUrl,
-                "(() => { const out=[]; const walk=n=>{if(n instanceof ShadowRoot){for(const c of n.children)walk(c);return;} if(n instanceof HTMLElement){const own=[...n.childNodes].filter(x=>x.nodeType===3).map(x=>x.textContent.trim()).filter(Boolean).join(' ');if(own)out.push(own);if(n.shadowRoot)walk(n.shadowRoot);for(const c of n.children)walk(c);}};walk(document.body);return [...new Set(out)].join(' | ');})()"
-            );
-            extensionsPageText = pageTextResponse.GetRawText();
-
-            var extensionDeadline = Stopwatch.StartNew();
-            while (extensionDeadline.Elapsed < TimeSpan.FromSeconds(12) && extensionTarget is null)
             {
-                extensionTarget = ChromeDevTools.GetTargets(port).FirstOrDefault(item =>
-                    item.Url is not null &&
-                    Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) &&
-                    string.Equals(uri.Scheme, "chrome-extension", StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(uri.Host, expectedId, StringComparison.OrdinalIgnoreCase));
-                if (extensionTarget is null)
-                {
-                    Thread.Sleep(200);
-                }
+                throw new InvalidOperationException(
+                    $"The folder dialog did not accept the exact test-extension directory: {extensionPath}");
             }
 
-            if (extensionTarget is not null)
+            extensionTarget = WaitForExtensionTarget(port, expectedId, TimeSpan.FromSeconds(15));
+            var manifestVersionVerified = VerifyExtensionRuntime(extensionTarget);
+
+            var initialProfileState = ReadProfileExtensionDiagnostics(profilePath, expectedId);
+            extensionManagerState = JsonSerializer.Serialize(new
+            {
+                stage = "initial",
+                extensionsPageUrl = extensionsPage.Url,
+                targetType = extensionTarget?.Type,
+                manifestVersionVerified,
+                profile = initialProfileState
+            });
+            extensionsPageText = WindowsExtensionsPageAutomator.ReadPageText(browser);
+
+            if (extensionTarget is not null && !initialProfileState.HasUnsupportedManifestReason)
             {
                 StopBrowserForRestart(browser);
                 browser.Dispose();
@@ -156,25 +151,41 @@ internal static class UiFunctionalTestService
                     [
                         "--no-first-run",
                         "--no-default-browser-check",
+                        "--lang=en-US",
+                        "--force-renderer-accessibility",
                         "--remote-debugging-port=0",
                         $"--user-data-dir={profilePath}",
-                        "chrome://extensions/"
+                        extensionsPageUrl
                     ],
                     timeout);
                 browser = Process.GetProcessById(checked((int)restartLaunch.ProcessId));
                 var restartPort = ChromeDevTools.WaitForPort(profilePath, browser, TimeSpan.FromSeconds(10));
-                var restartDeadline = Stopwatch.StartNew();
-                while (restartDeadline.Elapsed < TimeSpan.FromSeconds(12) && restartExtensionTarget is null)
+                _ = ChromeDebugLauncher.PatchExistingChromeProcesses(target, browser, restartLaunch.ModulePath);
+
+                restartExtensionTarget = WaitForExtensionTarget(restartPort, expectedId, TimeSpan.FromSeconds(15));
+                var restartManifestVerified = VerifyExtensionRuntime(restartExtensionTarget);
+                var restartProfileState = ReadProfileExtensionDiagnostics(profilePath, expectedId);
+
+                extensionManagerState = JsonSerializer.Serialize(new
                 {
-                    restartExtensionTarget = ChromeDevTools.GetTargets(restartPort).FirstOrDefault(item =>
-                        item.Url is not null &&
-                        Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) &&
-                        string.Equals(uri.Scheme, "chrome-extension", StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(uri.Host, expectedId, StringComparison.OrdinalIgnoreCase));
-                    if (restartExtensionTarget is null)
+                    initial = new
                     {
-                        Thread.Sleep(200);
+                        targetType = extensionTarget.Type,
+                        manifestVersionVerified,
+                        profile = initialProfileState
+                    },
+                    restart = new
+                    {
+                        processId = restartLaunch.ProcessId,
+                        targetType = restartExtensionTarget?.Type,
+                        manifestVersionVerified = restartManifestVerified,
+                        profile = restartProfileState
                     }
+                });
+
+                if (restartProfileState.HasUnsupportedManifestReason)
+                {
+                    restartExtensionTarget = null;
                 }
             }
         }
@@ -182,22 +193,7 @@ internal static class UiFunctionalTestService
         {
             if (browser is not null)
             {
-                try
-                {
-                    if (!browser.HasExited)
-                    {
-                        browser.Kill(entireProcessTree: true);
-                        browser.WaitForExit(5000);
-                    }
-                }
-                catch (InvalidOperationException)
-                {
-                    // The process exited during cleanup.
-                }
-                finally
-                {
-                    browser.Dispose();
-                }
+                StopOwnedTreeAndDispose(browser);
             }
 
             for (var attempt = 0; attempt < 5 && Directory.Exists(profilePath); attempt++)
@@ -222,7 +218,7 @@ internal static class UiFunctionalTestService
         var success = extensionTarget is not null && restartExtensionTarget is not null;
         return new UiFunctionalTestResult(
             success,
-            launch.ProcessId,
+            launch?.ProcessId ?? 0,
             expectedId,
             dialogTitle,
             folderDialogClosed,
@@ -236,10 +232,168 @@ internal static class UiFunctionalTestService
             extensionsPageText,
             removed,
             success
-                ? "Chrome loaded the exact MV2 test extension, then preserved and restarted its background page after a full browser restart."
+                ? "Browser loaded the exact MV2 test extension via UI Automation, executed its MV2 background page without DISABLE_UNSUPPORTED_MANIFEST_VERSION, and preserved it after a full browser restart."
                 : extensionTarget is null
-                    ? "The folder dialog completed, but the expected MV2 extension background target did not appear."
-                    : "Chrome loaded the MV2 extension initially, but its background page did not return after restarting the same profile.");
+                    ? "The folder dialog completed, but the expected MV2 extension target did not appear."
+                    : "The MV2 extension loaded initially, but did not remain active with a running background target after restarting the same profile.");
+    }
+
+    private static DevToolsTarget? WaitForExtensionsPageTarget(int port, string expectedUrl, TimeSpan timeout)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < timeout)
+        {
+            var targets = ChromeDevTools.GetTargets(port);
+            var match = targets.FirstOrDefault(item =>
+                item.Url is not null &&
+                (item.Url.StartsWith(expectedUrl, StringComparison.OrdinalIgnoreCase) ||
+                 item.Url.StartsWith("chrome://extensions", StringComparison.OrdinalIgnoreCase) ||
+                 item.Url.StartsWith("browser://extensions", StringComparison.OrdinalIgnoreCase)));
+            if (match is not null)
+            {
+                return match;
+            }
+
+            Thread.Sleep(150);
+        }
+
+        return null;
+    }
+
+    internal static DevToolsTarget? SelectExtensionTarget(
+        IEnumerable<DevToolsTarget> targets,
+        string expectedExtensionId)
+    {
+        var matching = targets
+            .Where(item =>
+                item.Url is not null &&
+                Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) &&
+                string.Equals(uri.Scheme, "chrome-extension", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(uri.Host, expectedExtensionId, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+
+        foreach (var preferredType in ExtensionTargetTypes)
+        {
+            var typed = matching.FirstOrDefault(item =>
+                string.Equals(item.Type, preferredType, StringComparison.OrdinalIgnoreCase));
+            if (typed is not null)
+            {
+                return typed;
+            }
+        }
+
+        return matching.FirstOrDefault();
+    }
+
+    private static DevToolsTarget? WaitForExtensionTarget(int port, string expectedExtensionId, TimeSpan timeout)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < timeout)
+        {
+            var match = SelectExtensionTarget(ChromeDevTools.GetTargets(port), expectedExtensionId);
+            if (match is not null)
+            {
+                return match;
+            }
+
+            Thread.Sleep(200);
+        }
+
+        return null;
+    }
+
+    private static bool VerifyExtensionRuntime(DevToolsTarget? target)
+    {
+        if (target?.WebSocketDebuggerUrl is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            var response = ChromeDevTools.EvaluateOnExtensionTarget(
+                target,
+                "chrome.runtime?.getManifest?.().manifest_version ?? 0");
+            return response.TryGetProperty("result", out var result) &&
+                   result.TryGetProperty("result", out var inner) &&
+                   inner.TryGetProperty("value", out var value) &&
+                   value.ValueKind == JsonValueKind.Number &&
+                   value.GetInt32() == 2;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    internal sealed record ProfileExtensionDiagnostics(
+        bool FoundInPreferences,
+        string SourceFile,
+        int? State,
+        IReadOnlyList<int> DisableReasons,
+        bool HasUnsupportedManifestReason);
+
+    internal static ProfileExtensionDiagnostics ReadProfileExtensionDiagnostics(
+        string profilePath,
+        string extensionId)
+    {
+        var defaultDir = Path.Combine(profilePath, "Default");
+        foreach (var fileName in new[] { "Secure Preferences", "Preferences" })
+        {
+            var filePath = Path.Combine(defaultDir, fileName);
+            if (!File.Exists(filePath))
+            {
+                continue;
+            }
+
+            try
+            {
+                using var stream = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                var root = JsonNode.Parse(stream)?.AsObject();
+                if (root?["extensions"]?["settings"]?[extensionId] is not JsonObject ext)
+                {
+                    continue;
+                }
+
+                int? state = ext["state"] is JsonValue stateVal && stateVal.TryGetValue<int>(out var s) ? s : null;
+                var reasons = new List<int>();
+                var disableNode = ext["disable_reasons"];
+                if (disableNode is JsonArray arr)
+                {
+                    foreach (var item in arr)
+                    {
+                        if (item is JsonValue v && v.TryGetValue<int>(out var r))
+                        {
+                            reasons.Add(r);
+                        }
+                    }
+                }
+                else if (disableNode is JsonValue maskVal && maskVal.TryGetValue<int>(out var mask))
+                {
+                    if ((mask & ChromeProfileRepair.UnsupportedManifestVersionReason) != 0)
+                    {
+                        reasons.Add(ChromeProfileRepair.UnsupportedManifestVersionReason);
+                    }
+                    else if (mask != 0)
+                    {
+                        reasons.Add(mask);
+                    }
+                }
+
+                var hasUnsupported = reasons.Contains(ChromeProfileRepair.UnsupportedManifestVersionReason);
+                return new ProfileExtensionDiagnostics(true, fileName, state, reasons, hasUnsupported);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            {
+                // File may be mid-flush; try next candidate.
+            }
+        }
+
+        return new ProfileExtensionDiagnostics(false, "none", null, [], false);
     }
 
     private static void StopBrowserForRestart(Process browser)
@@ -255,8 +409,6 @@ internal static class UiFunctionalTestService
             }
         }
 
-        // Retain only the tree captured before closing our root. Another browser
-        // or a concurrently started user session must never be cleanup targets.
         for (var attempt = 0; attempt < 20; attempt++)
         {
             var helpers = owned.Processes.Where(p => !p.HasExited).ToArray();
@@ -277,11 +429,48 @@ internal static class UiFunctionalTestService
                 }
                 catch (InvalidOperationException)
                 {
-                    // The helper exited during cleanup.
+                    // Helper exited during cleanup.
                 }
             }
 
             Thread.Sleep(250);
+        }
+    }
+
+    private static void StopOwnedTreeAndDispose(Process browser)
+    {
+        try
+        {
+            using var owned = ChromeProcessScope.CaptureOwnedTree(browser);
+            if (!browser.HasExited)
+            {
+                browser.Kill(entireProcessTree: true);
+                browser.WaitForExit(5000);
+            }
+
+            foreach (var helper in owned.Processes)
+            {
+                try
+                {
+                    if (!helper.HasExited)
+                    {
+                        helper.Kill(entireProcessTree: true);
+                        helper.WaitForExit(1000);
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    // Helper exited during cleanup.
+                }
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // Root already exited.
+        }
+        finally
+        {
+            browser.Dispose();
         }
     }
 }

@@ -122,7 +122,19 @@ internal static class NativeMethods
     [StructLayout(LayoutKind.Explicit, Size = 32)]
     internal struct InputUnion
     {
+        [FieldOffset(0)] internal MouseInput mouse;
         [FieldOffset(0)] internal KeyboardInput keyboard;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MouseInput
+    {
+        internal int dx;
+        internal int dy;
+        internal uint mouseData;
+        internal uint dwFlags;
+        internal uint time;
+        internal UIntPtr extraInfo;
     }
 
     [StructLayout(LayoutKind.Sequential)]

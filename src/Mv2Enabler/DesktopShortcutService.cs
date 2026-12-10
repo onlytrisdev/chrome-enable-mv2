@@ -26,7 +26,55 @@ internal static class DesktopShortcutService
         return shortcutPath;
     }
 
+    public static string CreateForBrowserLauncher(
+    string launcherExecutablePath,
+    ChromeInstallation installation)
+    {
+        var desktop = Environment.GetFolderPath(
+            Environment.SpecialFolder.DesktopDirectory);
+
+        if (string.IsNullOrWhiteSpace(desktop))
+        {
+            throw new DirectoryNotFoundException(
+                "The Desktop folder could not be found.");
+        }
+
+        var provider = installation.Provider;
+
+        var shortcutPath = Path.Combine(
+            desktop,
+            provider.GetShortcutFileName(installation.ExecutablePath));
+
+        var description = provider.GetShortcutDescription(
+            installation.ExecutablePath);
+
+        if (File.Exists(shortcutPath) &&
+            !IsOwnedShortcut(shortcutPath, description))
+        {
+            throw new IOException(
+                $"A different shortcut already uses the name '{Path.GetFileName(shortcutPath)}'.");
+        }
+
+        var arguments =
+            $"--auto-launch --browser-executable " +
+            ChromeDebugLauncher.QuoteArgument(installation.ExecutablePath);
+
+        Create(
+            shortcutPath,
+            launcherExecutablePath,
+            arguments,
+            description,
+            installation.ExecutablePath);
+
+        return shortcutPath;
+    }
+
     internal static bool IsOwnedShortcut(string shortcutPath)
+    => IsOwnedShortcut(shortcutPath, ShortcutDescription);
+
+    internal static bool IsOwnedShortcut(
+        string shortcutPath,
+        string expectedDescription)
     {
         var linkObject = Activator.CreateInstance(Type.GetTypeFromCLSID(
             new Guid("00021401-0000-0000-C000-000000000046"))!);
@@ -40,7 +88,10 @@ internal static class DesktopShortcutService
             ((IPersistFile)linkObject).Load(shortcutPath, 0);
             var description = new StringBuilder(256);
             ((IShellLinkW)linkObject).GetDescription(description, description.Capacity);
-            return string.Equals(description.ToString(), ShortcutDescription, StringComparison.Ordinal);
+            return string.Equals(
+    description.ToString(),
+    expectedDescription,
+    StringComparison.Ordinal);
         }
         catch (COMException)
         {
@@ -52,7 +103,24 @@ internal static class DesktopShortcutService
         }
     }
 
-    internal static void Create(string shortcutPath, string executablePath, string arguments)
+    internal static void Create(
+    string shortcutPath,
+    string executablePath,
+    string arguments)
+    {
+        Create(
+            shortcutPath,
+            executablePath,
+            arguments,
+            ShortcutDescription,
+            executablePath);
+    }
+    internal static void Create(
+        string shortcutPath,
+        string executablePath,
+        string arguments,
+        string description,
+        string iconPath)
     {
         var target = Path.GetFullPath(executablePath);
         if (!File.Exists(target))
@@ -75,8 +143,8 @@ internal static class DesktopShortcutService
             link.SetPath(target);
             link.SetArguments(arguments);
             link.SetWorkingDirectory(Path.GetDirectoryName(target)!);
-            link.SetDescription(ShortcutDescription);
-            link.SetIconLocation(target, 0);
+            link.SetDescription(description);
+            link.SetIconLocation(Path.GetFullPath(iconPath), 0);
             ((IPersistFile)linkObject).Save(shortcut, true);
         }
         finally

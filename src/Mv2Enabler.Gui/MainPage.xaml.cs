@@ -1,29 +1,29 @@
+
 using System.Diagnostics;
 using System.Text;
 using Microsoft.UI;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Mv2Enabler;
 
-// To learn more about WinUI, the WinUI project structure,
-// and more about our project templates, see: http://aka.ms/winui-project-info.
-
 namespace Mv2Enabler_Gui;
 
-/// <summary>
-/// The main content page displayed inside the application window.
-/// Add your UI logic, event handlers, and data binding here.
-/// </summary>
 public sealed partial class MainPage : Page
 {
-    private readonly DispatcherTimer _processTimer = new() { Interval = TimeSpan.FromSeconds(2) };
-    private ChromeInstallation? _installation;
-    private AnalysisReport? _analysis;
+    private readonly DispatcherTimer _processTimer = new()
+    {
+        Interval = TimeSpan.FromSeconds(2)
+    };
+
+    private readonly List<BrowserEntry> _browserEntries = [];
+    private readonly List<BrowserCard> _browserCards = [];
+
     private ReleaseUpdate? _availableUpdate;
+
     private bool _busy;
-    private bool _analysisFailed;
     private bool _checkingUpdate;
     private bool _installingUpdate;
     private bool _initializingSettings = true;
@@ -31,12 +31,15 @@ public sealed partial class MainPage : Page
     public MainPage()
     {
         InitializeComponent();
+
         LocalizationService.Initialize();
         SelectCurrentLanguage();
         LoadSettings();
         ApplyLanguage();
+
         Loaded += MainPage_Loaded;
         Unloaded += MainPage_Unloaded;
+
         _processTimer.Tick += (_, _) => UpdateProcessState();
     }
 
@@ -47,78 +50,155 @@ public sealed partial class MainPage : Page
         InstallUpdateButton.Visibility = _availableUpdate is null ? Visibility.Collapsed : Visibility.Visible;
         UpdateStatusText.Text = _availableUpdate is not null
             ? T("UpdateAvailable", _availableUpdate.Version)
-            : App.StartupUpdate.Error is { } error ? T("UpdateCheckFailed", error) : string.Empty;
+            : App.StartupUpdate.Error is { } error
+                ? T("UpdateCheckFailed", error)
+                : string.Empty;
+
         if (App.AutoLaunchRequested)
         {
             OpenExtensionsCheckBox.IsChecked = false;
         }
 
         await AnalyzeAsync();
-        if (App.StartupUpdate.Update is { } startupUpdate)
+
+        if (App.StartupUpdate.Update is { })
         {
-            ShowMessage(InfoBarSeverity.Informational, T("UpdateAvailable", startupUpdate.Version), T("ReviewUpdateBeforeLaunch"));
+            ShowMessage(
+                InfoBarSeverity.Informational,
+                T("UpdateAvailable", App.StartupUpdate.Update.Version),
+                T("ReviewUpdateBeforeLaunch"));
             return;
         }
+
         if (App.AutoLaunchRequested)
         {
-            if (_analysis?.Success == true)
+            var selected = FindAutoLaunchEntry();
+            if (selected?.Report is { Success: true, Target: not null })
             {
-                await LaunchAsync();
+                await LaunchAsync(selected);
             }
             else
             {
-                ShowMessage(InfoBarSeverity.Warning, T("AutoLaunchUnavailable"), T("UnsupportedChrome"));
+                ShowMessage(
+                    InfoBarSeverity.Warning,
+                    T("AutoLaunchUnavailable"),
+                    T("UnsupportedChrome"));
             }
         }
     }
 
-    private void MainPage_Unloaded(object sender, RoutedEventArgs e) => _processTimer.Stop();
-
-    private async void RefreshButton_Click(object sender, RoutedEventArgs e) => await AnalyzeAsync();
-
-    private void LanguageComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void MainPage_Unloaded(object sender, RoutedEventArgs e)
     {
-        if (LanguageComboBox.SelectedItem is not ComboBoxItem { Tag: string language })
+        _processTimer.Stop();
+    }
+
+    private async void RefreshButton_Click(
+        object sender,
+        RoutedEventArgs e)
+    {
+        await AnalyzeAsync();
+    }
+
+    private void LanguageComboBox_SelectionChanged(
+        object sender,
+        SelectionChangedEventArgs e)
+    {
+        if (LanguageComboBox.SelectedItem is not ComboBoxItem
+            {
+                Tag: string language
+            })
         {
             return;
         }
 
         LocalizationService.SetLanguage(language);
         ResultInfoBar.IsOpen = false;
+
         ApplyLanguage();
+        RenderBrowserCards();
+        UpdateProcessState();
     }
 
     private async Task AnalyzeAsync()
     {
         SetBusy(true);
-        _analysisFailed = false;
+
         ResultInfoBar.IsOpen = false;
+
         AnalysisStatusText.Text = T("AnalyzingSemantic");
         AnalysisStatusDot.Background = Brush(Colors.Gray);
 
         try
         {
-            var result = await Task.Run(() =>
+            var results = await Task.Run(() =>
             {
-                var installation = ChromeInstallationFinder.Find();
-                return (Installation: installation, Report: AnalysisService.Analyze(installation));
+                IReadOnlyList<ChromeInstallation> installations;
+
+                if (!string.IsNullOrWhiteSpace(App.BrowserExecutablePath))
+                {
+                    installations =
+                    [
+                        ChromeInstallationFinder.FindByExecutablePath(
+                            App.BrowserExecutablePath)
+                    ];
+                }
+                else
+                {
+                    installations = ChromeInstallationFinder.FindAll();
+                }
+
+                var entries = new List<BrowserEntry>();
+
+                foreach (var installation in installations)
+                {
+                    try
+                    {
+                        var report = AnalysisService.Analyze(installation);
+
+                        entries.Add(new BrowserEntry(
+                            installation,
+                            report,
+                            null));
+                    }
+                    catch (Exception error)
+                    {
+                        // One broken installation must not hide other browsers.
+                        entries.Add(new BrowserEntry(
+                            installation,
+                            null,
+                            error));
+                    }
+                }
+
+                return entries;
             });
 
-            _installation = result.Installation;
-            _analysis = result.Report;
-            ChromeVersionText.Text = T("Version", result.Report.Version);
-            ChromePathText.Text = result.Report.ChromePath;
-            DetailsTextBox.Text = FormatReport(result.Report);
+            _browserEntries.Clear();
+            _browserEntries.AddRange(results);
 
-            if (result.Report.Success && result.Report.Target is not null)
+            RenderBrowserCards();
+            UpdateDiscoverySummary();
+
+            DetailsTextBox.Text = string.Join(
+                Environment.NewLine + Environment.NewLine,
+                _browserEntries.Select(entry =>
+                    entry.Report is not null
+                        ? FormatReport(entry.Report)
+                        : $"{entry.Installation.BrowserName}" +
+                          $"{Environment.NewLine}{entry.Error}"));
+
+            var compatibleCount = _browserEntries.Count(entry =>
+                entry.Report is { Success: true, Target: not null });
+
+            if (_browserEntries.Count == 0)
             {
-                AnalysisStatusText.Text = ReadyStatus(result.Report);
-                AnalysisStatusDot.Background = Brush(Colors.LimeGreen);
+                ShowMessage(
+                    InfoBarSeverity.Warning,
+                    T("NoBrowsersFound"),
+                    T("NoBrowsersFoundHint"));
             }
-            else
+            else if (compatibleCount == 0)
             {
-                AnalysisStatusText.Text = T("NoSafeTarget");
-                AnalysisStatusDot.Background = Brush(Colors.OrangeRed);
                 ShowMessage(
                     InfoBarSeverity.Error,
                     T("CannotOpenChrome"),
@@ -127,13 +207,22 @@ public sealed partial class MainPage : Page
         }
         catch (Exception exception)
         {
-            _installation = null;
-            _analysis = null;
-            _analysisFailed = true;
+            _browserEntries.Clear();
+
+            RenderBrowserCards();
+
             AnalysisStatusText.Text = T("CannotAnalyze");
             AnalysisStatusDot.Background = Brush(Colors.OrangeRed);
+
+            ChromeVersionText.Text = T("VersionPlaceholder");
+            ChromePathText.Text = string.Empty;
+
             DetailsTextBox.Text = exception.ToString();
-            ShowMessage(InfoBarSeverity.Error, T("AnalysisError"), exception.Message);
+
+            ShowMessage(
+                InfoBarSeverity.Error,
+                T("AnalysisError"),
+                exception.Message);
         }
         finally
         {
@@ -142,123 +231,482 @@ public sealed partial class MainPage : Page
         }
     }
 
-    private async void LaunchButton_Click(object sender, RoutedEventArgs e) => await LaunchAsync();
-
-    private async Task LaunchAsync()
+    private void UpdateDiscoverySummary()
     {
-        if (_installation is null || _analysis?.Target is null || !_analysis.Success)
+        var total = _browserEntries.Count;
+
+        var compatible = _browserEntries.Count(entry =>
+            entry.Report is { Success: true, Target: not null });
+
+        if (total == 0)
+        {
+            AnalysisStatusText.Text = T("NoBrowsersFound");
+            AnalysisStatusDot.Background = Brush(Colors.OrangeRed);
+        }
+        else
+        {
+            AnalysisStatusText.Text = T("BrowserDiscoveryComplete");
+
+            AnalysisStatusDot.Background =
+                compatible == total
+                    ? Brush(Colors.LimeGreen)
+                    : Brush(Colors.Orange);
+
+        }
+
+        ChromeVersionText.Text =
+            T("CompatibleBrowserCount", compatible, total);
+
+        ChromePathText.Text = T("BrowserLocationsInCards");
+    }
+
+    private void RenderBrowserCards()
+    {
+        _browserCards.Clear();
+        BrowserCardsPanel.Children.Clear();
+
+        NoBrowsersText.Visibility =
+            _browserEntries.Count == 0
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+
+        foreach (var entry in _browserEntries)
+        {
+            var card = CreateBrowserCard(entry);
+
+            _browserCards.Add(card);
+            BrowserCardsPanel.Children.Add(card.Container);
+        }
+    }
+
+    private BrowserCard CreateBrowserCard(BrowserEntry entry)
+    {
+        var installation = entry.Installation;
+
+        var container = new Border
+        {
+            Padding = new Thickness(18),
+            Background = GetCardBackground(),
+            CornerRadius = new CornerRadius(12)
+        };
+
+        var content = new StackPanel
+        {
+            Spacing = 12
+        };
+
+        container.Child = content;
+
+        var header = new Grid
+        {
+            ColumnSpacing = 14
+        };
+
+        header.ColumnDefinitions.Add(
+            new ColumnDefinition
+            {
+                Width = GridLength.Auto
+            });
+
+        header.ColumnDefinitions.Add(
+            new ColumnDefinition
+            {
+                Width = new GridLength(1, GridUnitType.Star)
+            });
+
+        header.ColumnDefinitions.Add(
+            new ColumnDefinition
+            {
+                Width = GridLength.Auto
+            });
+
+        var icon = new FontIcon
+        {
+            Glyph = "\uE774",
+            FontSize = 28,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        Grid.SetColumn(icon, 0);
+        header.Children.Add(icon);
+
+        var information = new StackPanel
+        {
+            Spacing = 3
+        };
+
+        information.Children.Add(new TextBlock
+        {
+            Text = installation.BrowserName,
+            FontSize = 18,
+            FontWeight = FontWeights.SemiBold
+        });
+
+        information.Children.Add(new TextBlock
+        {
+            Text = T("Version", installation.Version),
+            Foreground = SecondaryBrush()
+        });
+
+        Grid.SetColumn(information, 1);
+        header.Children.Add(information);
+
+        var compatible =
+            entry.Report is { Success: true, Target: not null };
+
+        var statusDot = new Border
+        {
+            Width = 11,
+            Height = 11,
+            CornerRadius = new CornerRadius(6),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = Brush(
+                compatible ? Colors.LimeGreen : Colors.OrangeRed)
+        };
+
+        Grid.SetColumn(statusDot, 2);
+        header.Children.Add(statusDot);
+
+        content.Children.Add(header);
+
+        var pathText = new TextBlock
+        {
+            Text = installation.ExecutablePath,
+            Foreground = SecondaryBrush(),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap
+        };
+
+        content.Children.Add(pathText);
+
+        var statusText = new TextBlock
+        {
+            Text = entry.Report is { Success: true, Target: not null }
+                ? ReadyStatus(entry.Report)
+                : entry.Error is not null
+                    ? T("BrowserAnalysisError")
+                    : T("BrowserUnsupported"),
+            TextWrapping = TextWrapping.Wrap
+        };
+
+        content.Children.Add(statusText);
+
+        var processRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 9
+        };
+
+        var processDot = new Border
+        {
+            Width = 9,
+            Height = 9,
+            CornerRadius = new CornerRadius(5),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = Brush(Colors.LimeGreen)
+        };
+
+        var processText = new TextBlock
+        {
+            Text = T("BrowserProcessClosed"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = SecondaryBrush()
+        };
+
+        processRow.Children.Add(processDot);
+        processRow.Children.Add(processText);
+
+        content.Children.Add(processRow);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Left
+        };
+
+        var launchButton = new Button
+        {
+            Content = T("BrowserLaunchWithMv2"),
+            IsEnabled = compatible,
+            Style = Application.Current.Resources.TryGetValue(
+                "AccentButtonStyle",
+                out var accentStyle) && accentStyle is Style style
+                    ? style
+                    : null
+        };
+
+        var shortcutButton = new Button
+        {
+            Content = T("BrowserCreateShortcut")
+        };
+
+        var normalButton = new Button
+        {
+            Content = T("BrowserOpenNormally")
+        };
+
+        buttons.Children.Add(launchButton);
+        buttons.Children.Add(shortcutButton);
+        buttons.Children.Add(normalButton);
+
+        content.Children.Add(buttons);
+
+        var details = new Expander
+        {
+            Header = T("TechnicalDetails"),
+            IsExpanded = false,
+            Content = new TextBox
+            {
+                Text = entry.Report is not null
+                    ? FormatReport(entry.Report)
+                    : entry.Error?.ToString() ?? string.Empty,
+                AcceptsReturn = true,
+                IsReadOnly = true,
+                IsTabStop = false,
+                TextWrapping = TextWrapping.Wrap,
+                FontFamily = new Microsoft.UI.Xaml.Media.FontFamily(
+                    "Cascadia Mono"),
+                FontSize = 11,
+                MinHeight = 90,
+                Background = new SolidColorBrush(Colors.Transparent),
+                BorderThickness = new Thickness(0)
+            }
+        };
+
+        content.Children.Add(details);
+
+        var card = new BrowserCard
+        {
+            Entry = entry,
+            Container = container,
+            AnalysisDot = statusDot,
+            ProcessDot = processDot,
+            ProcessText = processText,
+            StatusText = statusText,
+            LaunchButton = launchButton,
+            ShortcutButton = shortcutButton,
+            NormalButton = normalButton
+        };
+
+        launchButton.Click += async (_, _) =>
+            await LaunchAsync(entry);
+
+        shortcutButton.Click += async (_, _) =>
+            await CreateShortcutAsync(entry);
+
+        normalButton.Click += (_, _) =>
+            OpenNormally(entry.Installation);
+
+        return card;
+    }
+
+    private Brush GetCardBackground()
+    {
+        if (Application.Current.Resources.TryGetValue(
+            "CardBackgroundBrush",
+            out var value) &&
+            value is Brush brush)
+        {
+            return brush;
+        }
+
+        return new SolidColorBrush(Colors.Transparent);
+    }
+
+    private Brush SecondaryBrush()
+    {
+        if (Resources.TryGetValue(
+            "TextFillColorSecondaryBrush",
+            out var value) &&
+            value is Brush brush)
+        {
+            return brush;
+        }
+
+        return new SolidColorBrush(Colors.Gray);
+    }
+
+    private BrowserEntry? FindAutoLaunchEntry()
+    {
+        if (!string.IsNullOrWhiteSpace(App.BrowserExecutablePath))
+        {
+            return _browserEntries.FirstOrDefault(entry =>
+                string.Equals(
+                    Path.GetFullPath(entry.Installation.ExecutablePath),
+                    Path.GetFullPath(App.BrowserExecutablePath),
+                    StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Preserve the behavior of the original generic Chrome shortcut.
+        return _browserEntries.FirstOrDefault(entry =>
+            entry.Installation.BrowserId == "chrome");
+    }
+
+    private async Task LaunchAsync(BrowserEntry entry)
+    {
+        var selectedInstallation = entry.Installation;
+        var currentEntry = _browserEntries.FirstOrDefault(item =>
+            string.Equals(
+                item.Installation.ExecutablePath,
+                selectedInstallation.ExecutablePath,
+                StringComparison.OrdinalIgnoreCase));
+
+        if (currentEntry?.Report is not
+            {
+                Success: true,
+                Target: not null
+            })
         {
             await AnalyzeAsync();
-            if (_installation is null || _analysis?.Target is null || !_analysis.Success)
+
+            currentEntry = _browserEntries.FirstOrDefault(item =>
+                string.Equals(
+                    item.Installation.ExecutablePath,
+                    selectedInstallation.ExecutablePath,
+                    StringComparison.OrdinalIgnoreCase));
+
+            if (currentEntry?.Report is not
+                {
+                    Success: true,
+                    Target: not null
+                })
             {
                 return;
             }
         }
 
-        var selectedInstallation = _installation;
+        selectedInstallation = currentEntry!.Installation;
+        var verifiedTarget = currentEntry.Report!.Target!;
         IReadOnlyList<string> chromeArguments = OpenExtensionsCheckBox.IsChecked == true
-            ? [.. App.ChromeArguments, "chrome://extensions/"]
+            ? [.. App.ChromeArguments, selectedInstallation.Provider.ExtensionsPageUrl]
             : App.ChromeArguments;
-
         SetBusy(true);
         ResultInfoBar.IsOpen = false;
         var launched = false;
         try
         {
-            var inspection = await Task.Run(() => RunningChromeSession.Inspect(selectedInstallation, chromeArguments));
-            if (inspection.State != ChromeSessionState.NoChrome)
+            await Task.Run(() => BrowserInstanceHelper.KillBackgroundTailsIfNoWindow(selectedInstallation));
+
+            var handlingInspect = true;
+            try
             {
-                if (RestartUnpatchedCheckBox.IsChecked != true || !inspection.CanRestart)
+                var inspection = await Task.Run(() => RunningChromeSession.Inspect(
+                    selectedInstallation, chromeArguments));
+                if (inspection.State != ChromeSessionState.NoChrome)
                 {
-                    ShowMessage(
-                        InfoBarSeverity.Warning,
-                        T("CannotOpenChrome"),
-                        RestartUnpatchedCheckBox.IsChecked != true
-                            ? T("CloseChrome")
-                            : T("CannotRestartRunningChrome"));
-                    return;
-                }
-
-                BusyRing.IsActive = false;
-                var initialDialog = new ContentDialog
-                {
-                    Name = "CloseSessionDialog",
-                    XamlRoot = this.XamlRoot ?? Content.XamlRoot,
-                    Title = T("CloseSessionDialogTitle"),
-                    Content = T("CloseSessionDialogContent"),
-                    PrimaryButtonText = T("CloseSessionConfirm"),
-                    CloseButtonText = T("Cancel"),
-                    DefaultButton = ContentDialogButton.Close
-                };
-
-                AutomationProperties.SetAutomationId(initialDialog, "CloseSessionDialog");
-                var initialResult = await initialDialog.ShowAsync();
-                if (initialResult != ContentDialogResult.Primary)
-                {
-                    return;
-                }
-
-                BusyRing.IsActive = true;
-                var closed = await Task.Run(() => RunningChromeSession.CloseUnpatchedSession(selectedInstallation, chromeArguments, forceClose: false, TimeSpan.FromSeconds(8), inspection));
-                if (!closed)
-                {
-                    var stillRunning = await Task.Run(() => RunningChromeSession.Inspect(selectedInstallation, chromeArguments));
-                    if (!stillRunning.CanRestart || stillRunning.ProcessId != inspection.ProcessId ||
-                        stillRunning.StartTimeUtcTicks != inspection.StartTimeUtcTicks)
+                    if (RestartUnpatchedCheckBox.IsChecked != true || !inspection.CanRestart)
                     {
-                        ShowMessage(InfoBarSeverity.Error, T("CannotOpenChrome"), T("CannotRestartRunningChrome"));
+                        ShowMessage(
+                            InfoBarSeverity.Warning,
+                            T("CannotOpenChrome"),
+                            RestartUnpatchedCheckBox.IsChecked != true
+                                ? T("CloseChrome")
+                                : T("CannotRestartRunningChrome"));
                         return;
                     }
+
                     BusyRing.IsActive = false;
-                    var forceDialog = new ContentDialog
+                    var initialDialog = new ContentDialog
                     {
-                        Name = "ForceCloseDialog",
-                        XamlRoot = this.XamlRoot ?? Content.XamlRoot,
-                        Title = T("ForceCloseDialogTitle"),
-                        Content = T("ForceCloseDialogContent"),
-                        PrimaryButtonText = T("ForceCloseConfirm"),
+                        Name = "CloseSessionDialog",
+                        XamlRoot = this.XamlRoot,
+                        Title = T("CloseSessionDialogTitle"),
+                        Content = T("CloseSessionDialogContent"),
+                        PrimaryButtonText = T("CloseSessionConfirm"),
                         CloseButtonText = T("Cancel"),
                         DefaultButton = ContentDialogButton.Close
                     };
-
-                    AutomationProperties.SetAutomationId(forceDialog, "ForceCloseDialog");
-                    var forceResult = await forceDialog.ShowAsync();
-                    if (forceResult != ContentDialogResult.Primary)
-                    {
+                    AutomationProperties.SetAutomationId(
+                        initialDialog, "CloseSessionDialog");
+                    var initialResult = await initialDialog.ShowAsync();
+                    if (initialResult != ContentDialogResult.Primary)
                         return;
-                    }
 
                     BusyRing.IsActive = true;
-                    var forceClosed = await Task.Run(() => RunningChromeSession.CloseUnpatchedSession(selectedInstallation, chromeArguments, forceClose: true, TimeSpan.FromSeconds(8), inspection));
-                    if (!forceClosed)
+                    var closed = await Task.Run(() => RunningChromeSession.CloseUnpatchedSession(
+                        selectedInstallation, chromeArguments, forceClose: false, TimeSpan.FromSeconds(8), inspection));
+                    if (!closed)
                     {
-                        ShowMessage(InfoBarSeverity.Error, T("CannotOpenChrome"), T("CannotRestartRunningChrome"));
-                        return;
+                        var stillRunning = await Task.Run(() => RunningChromeSession.Inspect(
+                            selectedInstallation, chromeArguments));
+                        if (!stillRunning.CanRestart ||
+                            stillRunning.ProcessId != inspection.ProcessId ||
+                            stillRunning.StartTimeUtcTicks != inspection.StartTimeUtcTicks)
+                        {
+                            ShowMessage(
+                                InfoBarSeverity.Error,
+                                T("CannotOpenChrome"),
+                                T("CannotRestartRunningChrome"));
+                            return;
+                        }
+
+                        BusyRing.IsActive = false;
+                        var forceDialog = new ContentDialog
+                        {
+                            Name = "ForceCloseDialog",
+                            XamlRoot = this.XamlRoot,
+                            Title = T("ForceCloseDialogTitle"),
+                            Content = T("ForceCloseDialogContent"),
+                            PrimaryButtonText = T("ForceCloseConfirm"),
+                            CloseButtonText = T("Cancel"),
+                            DefaultButton = ContentDialogButton.Close
+                        };
+                        AutomationProperties.SetAutomationId(
+                            forceDialog, "ForceCloseDialog");
+                        var forceResult = await forceDialog.ShowAsync();
+                        if (forceResult != ContentDialogResult.Primary)
+                            return;
+
+                        BusyRing.IsActive = true;
+                        var forceClosed = await Task.Run(() => RunningChromeSession.CloseUnpatchedSession(
+                            selectedInstallation, chromeArguments, forceClose: true, TimeSpan.FromSeconds(8), inspection));
+                        if (!forceClosed)
+                        {
+                            ShowMessage(
+                                InfoBarSeverity.Error,
+                                T("CannotOpenChrome"),
+                                T("CannotRestartRunningChrome"));
+                            return;
+                        }
                     }
                 }
+
+                handlingInspect = false;
+            }
+            catch (InvalidOperationException ex) when (
+                handlingInspect &&
+                (ex.Message.Contains("detected Unknown", StringComparison.OrdinalIgnoreCase) ||
+                 ex.Message.Contains("actual=unreadable", StringComparison.OrdinalIgnoreCase)))
+            {
+                await Task.Run(() => BrowserInstanceHelper.ForceKillAllBrowserProcesses(selectedInstallation));
             }
 
             await Task.Run(() =>
-            {
-                ChromeDebugLauncher.EnsureChromeIsNotRunning(selectedInstallation);
-                // Chrome may update while a confirmation dialog is open. Do not launch with
-                // a stale installation/RVA snapshot after the existing session has closed.
-                var currentInstallation = ChromeInstallationFinder.Find(selectedInstallation.ExecutablePath);
-                var currentReport = AnalysisService.Analyze(currentInstallation);
-                if (!currentReport.Success || currentReport.Target is null)
-                    throw new InvalidOperationException(T("UnsupportedChrome"));
-                ChromeProfileRepair.RepairBeforeLaunch(currentInstallation, chromeArguments);
-                ChromeDebugLauncher.Launch(
-                    currentInstallation,
-                    currentReport.Target,
-                    chromeArguments,
-                    TimeSpan.FromSeconds(20));
-            });
+        {
+            BrowserInstanceHelper.KillBackgroundTailsIfNoWindow(selectedInstallation);
+            ChromeDebugLauncher.EnsureChromeIsNotRunning(selectedInstallation);
+            ChromeProfileRepair.RepairBeforeLaunch(selectedInstallation, chromeArguments);
+            var launchResult = ChromeDebugLauncher.Launch(
+                selectedInstallation,
+                verifiedTarget,
+                chromeArguments,
+                TimeSpan.FromSeconds(20));
+            BrowserInstanceHelper.WatchAndPatchAllBrowserProcesses(
+                selectedInstallation,
+                verifiedTarget,
+                launchResult.ModulePath,
+                TimeSpan.FromSeconds(3.5));
+        });
             launched = true;
         }
         catch (Exception exception)
         {
-            DetailsTextBox.Text = exception + Environment.NewLine + Environment.NewLine + DetailsTextBox.Text;
+            DetailsTextBox.Text =
+                exception + Environment.NewLine +
+                Environment.NewLine +
+                DetailsTextBox.Text;
+
             ShowMessage(
                 InfoBarSeverity.Error,
                 T("CannotOpenChrome"),
@@ -271,17 +719,70 @@ public sealed partial class MainPage : Page
         }
 
         if (launched)
-        {
             Application.Current.Exit();
+    }
+
+    private async Task CreateShortcutAsync(BrowserEntry entry)
+    {
+        try
+        {
+            var executable = Environment.ProcessPath
+                ?? throw new InvalidOperationException(
+                    "The launcher path is unavailable.");
+
+            var path = await Task.Run(() =>
+                DesktopShortcutService.CreateForBrowserLauncher(
+                    executable,
+                    entry.Installation));
+
+            ShowMessage(
+                InfoBarSeverity.Success,
+                T("ShortcutCreated"),
+                path);
+        }
+        catch (Exception exception)
+        {
+            ShowMessage(
+                InfoBarSeverity.Error,
+                T("ShortcutError"),
+                exception.Message);
+        }
+    }
+
+    private void OpenNormally(ChromeInstallation installation)
+    {
+        try
+        {
+            var startInfo = new ProcessStartInfo(
+                installation.ExecutablePath)
+            {
+                UseShellExecute = true
+            };
+
+            foreach (var argument in App.ChromeArguments)
+                startInfo.ArgumentList.Add(argument);
+
+            Process.Start(startInfo);
+
+            Application.Current.Exit();
+        }
+        catch (Exception exception)
+        {
+            ShowMessage(
+                InfoBarSeverity.Error,
+                T("CannotOpenChrome"),
+                exception.Message);
         }
     }
 
     private void LoadSettings()
     {
         _initializingSettings = true;
+
         try
         {
-            RestartUnpatchedCheckBox.IsChecked = LauncherSettings.RestartUnpatchedEnabled;
+            RestartUnpatchedCheckBox.IsChecked =
+                LauncherSettings.RestartUnpatchedEnabled;
         }
         catch (Exception)
         {
@@ -293,14 +794,15 @@ public sealed partial class MainPage : Page
         }
     }
 
-    private void RestartUnpatchedCheckBox_Changed(object sender, RoutedEventArgs e)
+    private void RestartUnpatchedCheckBox_Changed(
+        object sender,
+        RoutedEventArgs e)
     {
         if (_initializingSettings)
-        {
             return;
-        }
 
         var isChecked = RestartUnpatchedCheckBox.IsChecked == true;
+
         try
         {
             LauncherSettings.RestartUnpatchedEnabled = isChecked;
@@ -308,74 +810,63 @@ public sealed partial class MainPage : Page
         catch (Exception error)
         {
             _initializingSettings = true;
-            RestartUnpatchedCheckBox.IsChecked = LauncherSettings.RestartUnpatchedEnabled;
+
+            RestartUnpatchedCheckBox.IsChecked =
+                LauncherSettings.RestartUnpatchedEnabled;
+
             _initializingSettings = false;
-            ShowMessage(InfoBarSeverity.Error, T("SettingsSaveFailed"), error.Message);
+
+            ShowMessage(
+                InfoBarSeverity.Error,
+                T("SettingsSaveFailed"),
+                error.Message);
         }
 
         UpdateProcessState();
     }
 
-    private async void CreateShortcutButton_Click(object sender, RoutedEventArgs e)
+    private async void CheckUpdateButton_Click(
+        object sender,
+        RoutedEventArgs e)
     {
-        try
-        {
-            var executable = Environment.ProcessPath
-                ?? throw new InvalidOperationException("The launcher path is unavailable.");
-            var path = await Task.Run(() => DesktopShortcutService.CreateForLauncher(executable));
-            ShowMessage(InfoBarSeverity.Success, T("ShortcutCreated"), path);
-        }
-        catch (Exception exception)
-        {
-            ShowMessage(InfoBarSeverity.Error, T("ShortcutError"), exception.Message);
-        }
-    }
-
-    private void OpenChromeButton_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            var chrome = _installation?.ExecutablePath ?? ChromeInstallationFinder.Find().ExecutablePath;
-            var startInfo = new ProcessStartInfo(chrome) { UseShellExecute = true };
-            foreach (var argument in App.ChromeArguments)
-            {
-                startInfo.ArgumentList.Add(argument);
-            }
-            Process.Start(startInfo);
-            Application.Current.Exit();
-        }
-        catch (Exception exception)
-        {
-            ShowMessage(InfoBarSeverity.Error, T("CannotOpenChrome"), exception.Message);
-        }
-    }
-
-    private async void CheckUpdateButton_Click(object sender, RoutedEventArgs e) =>
         await CheckUpdateAsync(showCurrentStatus: true);
+    }
 
     private async Task CheckUpdateAsync(bool showCurrentStatus)
     {
         if (_checkingUpdate || _installingUpdate)
-        {
             return;
-        }
 
         _checkingUpdate = true;
         CheckUpdateButton.IsEnabled = false;
+
         UpdateStatusText.Text = T("CheckingUpdates");
+
         try
         {
             var version = typeof(App).Assembly.GetName().Version
-                ?? throw new InvalidOperationException("The launcher version is unavailable.");
-            _availableUpdate = await ReleaseUpdateService.CheckAsync(version);
-            InstallUpdateButton.Visibility = _availableUpdate is null ? Visibility.Collapsed : Visibility.Visible;
-            UpdateStatusText.Text = _availableUpdate is null
-                ? (showCurrentStatus ? T("UpToDate") : string.Empty)
-                : T("UpdateAvailable", _availableUpdate.Version);
+                ?? throw new InvalidOperationException(
+                    "The launcher version is unavailable.");
+
+            _availableUpdate =
+                await ReleaseUpdateService.CheckAsync(version);
+
+            InstallUpdateButton.Visibility =
+                _availableUpdate is null
+                    ? Visibility.Collapsed
+                    : Visibility.Visible;
+
+            UpdateStatusText.Text =
+                _availableUpdate is null
+                    ? (showCurrentStatus ? T("UpToDate") : string.Empty)
+                    : T("UpdateAvailable", _availableUpdate.Version);
         }
         catch (Exception exception)
         {
-            UpdateStatusText.Text = showCurrentStatus ? T("UpdateCheckFailed", exception.Message) : string.Empty;
+            UpdateStatusText.Text =
+                showCurrentStatus
+                    ? T("UpdateCheckFailed", exception.Message)
+                    : string.Empty;
         }
         finally
         {
@@ -384,68 +875,157 @@ public sealed partial class MainPage : Page
         }
     }
 
-    private async void InstallUpdateButton_Click(object sender, RoutedEventArgs e)
+    private async void InstallUpdateButton_Click(
+        object sender,
+        RoutedEventArgs e)
     {
         if (_availableUpdate is null || _installingUpdate)
-        {
             return;
-        }
 
         _installingUpdate = true;
+
         InstallUpdateButton.IsEnabled = false;
         CheckUpdateButton.IsEnabled = false;
         RestartUnpatchedCheckBox.IsEnabled = false;
-        LaunchButton.IsEnabled = false;
-        UpdateStatusText.Text = T("InstallingUpdate", _availableUpdate.Version);
+
+        UpdateStatusText.Text =
+            T("InstallingUpdate", _availableUpdate.Version);
+
         try
         {
-            var executable = await ReleaseUpdateService.InstallAsync(_availableUpdate);
-            await Task.Run(() => DesktopShortcutService.CreateForLauncher(executable));
-            Process.Start(new ProcessStartInfo(executable) { UseShellExecute = true });
+            var executable =
+                await ReleaseUpdateService.InstallAsync(_availableUpdate);
+
+            // Recreate shortcuts for every currently detected installation,
+            // so they point to the updated launcher executable.
+            var installations =
+                await Task.Run(() => ChromeInstallationFinder.FindAll());
+
+            await Task.Run(() =>
+            {
+                foreach (var installation in installations)
+                {
+                    DesktopShortcutService.CreateForBrowserLauncher(
+                        executable,
+                        installation);
+                }
+            });
+
+            Process.Start(new ProcessStartInfo(executable)
+            {
+                UseShellExecute = true
+            });
+
             Application.Current.Exit();
         }
         catch (Exception exception)
         {
-            UpdateStatusText.Text = T("UpdateInstallFailed", exception.Message);
+            UpdateStatusText.Text =
+                T("UpdateInstallFailed", exception.Message);
         }
         finally
         {
             _installingUpdate = false;
             InstallUpdateButton.IsEnabled = true;
             CheckUpdateButton.IsEnabled = true;
+
             UpdateProcessState();
         }
     }
 
     private void UpdateProcessState()
     {
-        using var processes = _installation is null ? null : ChromeProcessScope.Capture(_installation.ExecutablePath);
-        var count = processes?.Count ?? 0;
-        var running = count > 0;
-        ProcessStatusText.Text = running
-            ? T("ChromeRunning", count)
-            : T("ChromeClosed");
-        ProcessStatusDot.Background = Brush(running ? Colors.Gold : Colors.LimeGreen);
+        var totalProcesses = 0;
 
-        var canLaunchRunning = running && (RestartUnpatchedCheckBox.IsChecked == true);
-        var isSafeAnalysis = _analysis?.Success == true && _analysis.Target is not null;
-        LaunchButton.IsEnabled = !_busy && !_installingUpdate && (!running || canLaunchRunning) && isSafeAnalysis;
-        RestartUnpatchedCheckBox.IsEnabled = !_busy && !_installingUpdate;
+        foreach (var card in _browserCards)
+        {
+            var count = 0;
+            var unidentified = 0;
+            var inspectionFailed = false;
+
+            try
+            {
+                using var scope = ChromeProcessScope.Capture(
+                    card.Entry.Installation.ExecutablePath);
+
+                count = scope.Count;
+                unidentified = scope.UnidentifiedCount;
+            }
+            catch (Exception)
+            {
+                inspectionFailed = true;
+            }
+
+            totalProcesses += count;
+
+            if (inspectionFailed || unidentified > 0)
+            {
+                card.ProcessDot.Background = Brush(Colors.Orange);
+                card.ProcessText.Text = T("BrowserProcessUnknown");
+            }
+            else if (count > 0)
+            {
+                card.ProcessDot.Background = Brush(Colors.Gold);
+                card.ProcessText.Text = T("BrowserProcessRunning", count);
+            }
+            else
+            {
+                card.ProcessDot.Background = Brush(Colors.LimeGreen);
+                card.ProcessText.Text = T("BrowserProcessClosed");
+            }
+
+            var isSafe = card.Entry.Report is
+            {
+                Success: true,
+                Target: not null
+            };
+
+            //var canLaunch = !inspectionFailed && unidentified == 0 && (count == 0 || RestartUnpatchedCheckBox.IsChecked == true);
+
+            card.LaunchButton.IsEnabled =
+                !_busy &&
+                !_installingUpdate &&
+                isSafe;// && canLaunch;
+
+            card.ShortcutButton.IsEnabled =
+                !_busy && !_installingUpdate;
+
+            card.NormalButton.IsEnabled =
+                !_busy && !_installingUpdate;
+        }
+
+        ProcessStatusText.Text =
+            totalProcesses == 0
+                ? T("NoBrowserProcessesRunning")
+                : T("TotalRunningProcesses", totalProcesses);
+
+        ProcessStatusDot.Background =
+            totalProcesses == 0
+                ? Brush(Colors.LimeGreen)
+                : Brush(Colors.Gold);
+
+        RestartUnpatchedCheckBox.IsEnabled =
+            !_busy && !_installingUpdate;
     }
 
     private void SetBusy(bool busy)
     {
         _busy = busy;
         BusyRing.IsActive = busy;
-        if (busy)
-        {
-            LaunchButton.IsEnabled = false;
-        }
-        RestartUnpatchedCheckBox.IsEnabled = !_busy && !_installingUpdate;
-        InstallUpdateButton.IsEnabled = !_busy && !_installingUpdate;
+        RefreshButton.IsEnabled = !busy;
+        CheckUpdateButton.IsEnabled = !busy && !_checkingUpdate;
+        InstallUpdateButton.IsEnabled = !busy && !_installingUpdate;
+
+        RestartUnpatchedCheckBox.IsEnabled =
+            !busy && !_installingUpdate;
+
+        UpdateProcessState();
     }
 
-    private void ShowMessage(InfoBarSeverity severity, string title, string message)
+    private void ShowMessage(
+        InfoBarSeverity severity,
+        string title,
+        string message)
     {
         ResultInfoBar.Severity = severity;
         ResultInfoBar.Title = title;
@@ -455,7 +1035,9 @@ public sealed partial class MainPage : Page
 
     private string FriendlyError(Exception exception)
     {
-        if (exception.Message.Contains("Chrome is already running", StringComparison.OrdinalIgnoreCase))
+        if (exception.Message.Contains(
+            "already running",
+            StringComparison.OrdinalIgnoreCase))
         {
             return T("CloseChrome");
         }
@@ -467,7 +1049,10 @@ public sealed partial class MainPage : Page
     {
         foreach (var item in LanguageComboBox.Items.OfType<ComboBoxItem>())
         {
-            if (string.Equals(item.Tag as string, LocalizationService.CurrentLanguage, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(
+                item.Tag as string,
+                LocalizationService.CurrentLanguage,
+                StringComparison.OrdinalIgnoreCase))
             {
                 LanguageComboBox.SelectedItem = item;
                 return;
@@ -480,86 +1065,116 @@ public sealed partial class MainPage : Page
         LanguageLabelText.Text = T("LanguageLabel");
         HeroTitleText.Text = T("HeroTitle");
         HeroSubtitleText.Text = T("HeroSubtitle");
+
         BrowserStatusHeaderText.Text = T("BrowserStatus");
         LaunchOptionsHeaderText.Text = T("LaunchOptions");
+
+        BrowserCardsHeaderText.Text = T("DetectedBrowsers");
+        NoBrowsersText.Text = T("NoBrowsersFoundHint");
+
         OpenExtensionsCheckBox.Content = T("OpenExtensions");
         RestartUnpatchedCheckBox.Content = T("RestartUnpatched");
-        LaunchButtonText.Text = T("LaunchButton");
+
         RefreshButtonText.Text = T("Refresh");
-        CreateShortcutButtonText.Text = T("CreateShortcut");
-        OpenChromeButtonText.Text = T("OpenChromeNormally");
+        HintText.Text = T("MultiBrowserHint");
+
         CheckUpdateButtonText.Text = T("CheckUpdates");
         InstallUpdateButtonText.Text = T("InstallUpdate");
-        HintText.Text = T("Hint");
+
         TechnicalDetailsExpander.Header = T("TechnicalDetails");
 
-        if (_busy)
+        if (_browserEntries.Count == 0)
         {
-            AnalysisStatusText.Text = T("AnalyzingSemantic");
-        }
-        else if (_analysisFailed)
-        {
-            AnalysisStatusText.Text = T("CannotAnalyze");
-        }
-        else if (_analysis is null)
-        {
-            AnalysisStatusText.Text = T("CheckingChrome");
-        }
-        else
-        {
-            AnalysisStatusText.Text = _analysis.Success ? ReadyStatus(_analysis) : T("NoSafeTarget");
-        }
-
-        if (_analysis is null)
-        {
+            AnalysisStatusText.Text = T("NoBrowsersFound");
             ChromeVersionText.Text = T("VersionPlaceholder");
-            if (!_analysisFailed)
-            {
-                ChromePathText.Text = T("FindingChrome");
-                DetailsTextBox.Text = T("NoAnalysis");
-            }
+            ChromePathText.Text = string.Empty;
         }
         else
         {
-            ChromeVersionText.Text = T("Version", _analysis.Version);
+            UpdateDiscoverySummary();
         }
 
         UpdateProcessState();
     }
 
-    private static string T(string key, params object[] arguments) => LocalizationService.Text(key, arguments);
+    private static string T(string key, params object[] arguments)
+        => LocalizationService.Text(key, arguments);
 
-    private static SolidColorBrush Brush(Windows.UI.Color color) => new(color);
+    private static SolidColorBrush Brush(Windows.UI.Color color)
+        => new(color);
 
-    private static string ReadyStatus(AnalysisReport report) => report.CacheHit
-        ? T("ReadyCached", report.AnalysisMilliseconds)
-        : report.Target?.RuleId == AutomaticGateLocator.Rule ? T("ReadyAutomatic", report.AnalysisMilliseconds) : T("Ready");
+    private static string ReadyStatus(AnalysisReport report)
+    {
+        if (report.CacheHit)
+            return T("ReadyCached", report.AnalysisMilliseconds);
+
+        return report.Target?.RuleId == AutomaticGateLocator.Rule
+            ? T("ReadyAutomatic", report.AnalysisMilliseconds)
+            : T("Ready");
+    }
 
     private static string FormatReport(AnalysisReport report)
     {
         var builder = new StringBuilder();
-        builder.AppendLine(report.Success ? "ANALYSIS: SAFE TARGET FOUND" : "ANALYSIS: NO SAFE TARGET");
-        builder.AppendLine($"Chrome:  {report.ChromePath}");
-        builder.AppendLine($"DLL:     {report.DllPath}");
+
+        builder.AppendLine(
+            report.Success
+                ? "ANALYSIS: SAFE TARGET FOUND"
+                : "ANALYSIS: NO SAFE TARGET");
+
+        builder.AppendLine($"Browser: {report.ChromePath}");
+        builder.AppendLine($"DLL: {report.DllPath}");
         builder.AppendLine($"Version: {report.Version}");
         builder.AppendLine($"SHA-256: {report.Sha256}");
-        builder.AppendLine($"Source:  {(report.CacheHit ? "verified local cache" : "local analysis")} ({report.AnalysisMilliseconds} ms)");
-        builder.AppendLine($"Matches: pattern={report.PatternMatchCount}, semantic={report.SemanticMatchCount}");
+
+        builder.AppendLine(
+            $"Source: {(report.CacheHit ? "verified local cache" : "local analysis")} " +
+            $"({report.AnalysisMilliseconds} ms)");
+
+        builder.AppendLine(
+            $"Matches: pattern={report.PatternMatchCount}, " +
+            $"semantic={report.SemanticMatchCount}");
+
         if (report.Target is { } target)
         {
-            builder.AppendLine($"Rule:    {target.RuleId}");
-            builder.AppendLine($"Edits:   {target.AdditionalEdits.Count + 1} verified RAM bytes");
+            builder.AppendLine($"Rule: {target.RuleId}");
+
+            builder.AppendLine(
+                $"Edits: {target.AdditionalEdits.Count + 1} verified RAM bytes");
+
             foreach (var evidence in target.Evidence)
-            {
-                builder.AppendLine($"  ✓ {evidence}");
-            }
+                builder.AppendLine($" ✓ {evidence}");
         }
 
         foreach (var diagnostic in report.Diagnostics)
-        {
-            builder.AppendLine($"  - {diagnostic}");
-        }
+            builder.AppendLine($" - {diagnostic}");
 
         return builder.ToString().TrimEnd();
+    }
+
+    private sealed record BrowserEntry(
+        ChromeInstallation Installation,
+        AnalysisReport? Report,
+        Exception? Error);
+
+    private sealed class BrowserCard
+    {
+        internal required BrowserEntry Entry { get; init; }
+
+        internal required Border Container { get; init; }
+
+        internal required Border AnalysisDot { get; init; }
+
+        internal required Border ProcessDot { get; init; }
+
+        internal required TextBlock ProcessText { get; init; }
+
+        internal required TextBlock StatusText { get; init; }
+
+        internal required Button LaunchButton { get; init; }
+
+        internal required Button ShortcutButton { get; init; }
+
+        internal required Button NormalButton { get; init; }
     }
 }

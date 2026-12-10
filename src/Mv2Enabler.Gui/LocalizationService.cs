@@ -7,6 +7,7 @@ internal static class LocalizationService
     private const string Vietnamese = "vi";
     private const string English = "en";
     private const string SimplifiedChinese = "zh-CN";
+    private const string Russian = "ru";
     private static readonly string SettingsPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "ChromeMv2Launcher",
@@ -133,7 +134,24 @@ internal static class LocalizationService
                 ["ForceCloseDialogContent"] = "Chrome is still running and could not be closed gracefully. Force closing will discard any unsaved work immediately. Do you want to force close all matching windows?",
                 ["ForceCloseConfirm"] = "Force close",
                 ["CannotRestartRunningChrome"] = "Chrome is running and cannot be restarted safely. Another session, different profile, or unrelated process was detected. Please close Chrome manually.",
-                ["CloseChromeFailed"] = "Could not close the running Chrome session. Please close all Chrome windows manually."
+                ["CloseChromeFailed"] = "Could not close the running Chrome session. Please close all Chrome windows manually.",
+                ["DetectedBrowsers"] = "Detected browser installations",
+                ["NoBrowsersFound"] = "No supported browsers found",
+                ["NoBrowsersFoundHint"] = "Install a supported Chromium browser or check its installation path.",
+                ["BrowserDiscoveryComplete"] = "Browser discovery completed",
+                ["CompatibleBrowserCount"] = "Compatible: {0} of {1}",
+                ["BrowserLocationsInCards"] = "Installation paths and analysis results are displayed below.",
+                ["BrowserLaunchWithMv2"] = "Launch with MV2",
+                ["BrowserCreateShortcut"] = "Create desktop shortcut",
+                ["BrowserOpenNormally"] = "Open normally",
+                ["BrowserAnalysisError"] = "Analysis failed",
+                ["BrowserUnsupported"] = "No verified safe patch was found for this installation.",
+                ["BrowserProcessClosed"] = "Browser is not running",
+                ["BrowserProcessRunning"] = "Browser is running ({0} processes)",
+                ["BrowserProcessUnknown"] = "Some browser processes could not be identified.",
+                ["NoBrowserProcessesRunning"] = "No supported browser processes are running",
+                ["TotalRunningProcesses"] = "Running browser processes: {0}",
+                ["MultiBrowserHint"] = "Each browser has its own MV2 launcher shortcut. The original browser files are not modified.",
             },
             [SimplifiedChinese] = new Dictionary<string, string>
             {
@@ -194,6 +212,83 @@ internal static class LocalizationService
                 ["ForceCloseConfirm"] = "强制关闭",
                 ["CannotRestartRunningChrome"] = "Chrome 正在运行且无法安全重启。检测到其他会话、不同配置文件或不相关的进程。请手动关闭 Chrome。",
                 ["CloseChromeFailed"] = "无法关闭正在运行的 Chrome 会话。请手动关闭所有 Chrome 窗口。"
+            },
+            [Russian] = new Dictionary<string, string>
+            {
+                ["LanguageLabel"] = "Язык",
+                ["HeroTitle"] = "Сохраните работу Manifest V2",
+                ["HeroSubtitle"] = "Автоматическая проверка браузера, восстановление установленных расширений MV2 и безопасный патч в оперативной памяти.",
+                ["CheckingChrome"] = "Проверка Chrome…",
+                ["VersionPlaceholder"] = "Версия: —",
+                ["Version"] = "Версия: {0}",
+                ["FindingChrome"] = "Поиск chrome.exe…",
+                ["BrowserStatus"] = "Статус браузера",
+                ["LaunchOptions"] = "Параметры запуска",
+                ["OpenExtensions"] = "Открыть страницу управления расширениями",
+                ["LaunchButton"] = "Запустить Chrome с Manifest V2",
+                ["Refresh"] = "Проверить снова",
+                ["Hint"] = "Расширение достаточно установить один раз. Лаунчер автоматически закроется после успешного запуска Chrome.",
+                ["TechnicalDetails"] = "Технические подробности",
+                ["NoAnalysis"] = "Данных анализа пока нет.",
+                ["AnalyzingSemantic"] = "Анализ семантических сигнатур…",
+                ["Ready"] = "Готово — найдена безопасная цель для патча",
+                ["ReadyCached"] = "Готово — проверенный кэш ({0} мс)",
+                ["ReadyAutomatic"] = "Готово — смещения найдены автоматически ({0} мс)",
+                ["NoSafeTarget"] = "Безопасная цель для патча не найдена",
+                ["CannotOpenChrome"] = "Не удалось запустить браузер",
+                ["UnsupportedChrome"] = "Эта сборка браузера не соответствует семантической сигнатуре. Инструмент безопасно остановился, ничего не меняя.",
+                ["CannotAnalyze"] = "Не удалось проанализировать браузер",
+                ["AnalysisError"] = "Ошибка анализа",
+                ["LaunchSuccessTitle"] = "Chrome запущен с Manifest V2",
+                ["LaunchSuccess"] = "RAM-патч подтверждён для PID {0}.",
+                ["LaunchSuccessWithRepair"] = "RAM-патч подтверждён для PID {0}. Автоматически восстановлено расширений MV2: {1}.",
+                ["ChromeRunning"] = "Chrome запущен (процессов: {0})",
+                ["ChromeClosed"] = "Chrome закрыт — можно запускать",
+                ["CloseChrome"] = "Полностью закройте все окна браузера. Кнопка запуска снова станет активной через несколько секунд.",
+                ["CreateShortcut"] = "Создать ярлык в один клик",
+                ["ShortcutCreated"] = "Ярлык создан",
+                ["ShortcutError"] = "Не удалось создать ярлык",
+                ["OpenChromeNormally"] = "Открыть Chrome как обычно",
+                ["NormalChromeOpened"] = "Chrome открыт в обычном режиме",
+                ["NormalChromeHint"] = "В этой сессии Chrome патч MV2 не применён.",
+                ["AutoLaunchUnavailable"] = "Не удалось запустить браузер с MV2",
+                ["CheckUpdates"] = "Проверить обновления",
+                ["CheckingUpdates"] = "Проверка обновлений…",
+                ["UpToDate"] = "Установлена актуальная версия.",
+                ["UpdateAvailable"] = "Доступна версия {0}.",
+                ["ReviewUpdateBeforeLaunch"] = "Доступна новая версия лаунчера. Нажмите «Установить обновление» или запустите браузер вручную.",
+                ["InstallUpdate"] = "Установить обновление",
+                ["InstallingUpdate"] = "Загрузка и установка версии {0}…",
+                ["UpdateCheckFailed"] = "Не удалось проверить обновления: {0}",
+                ["UpdateInstallFailed"] = "Не удалось установить обновление: {0}",
+                ["SettingsSaveFailed"] = "Не удалось сохранить настройки",
+                ["RestartUnpatched"] = "Закрыть и перезапустить непропатченный браузер (несохранённые данные могут быть потеряны)",
+                ["CloseSessionDialogTitle"] = "Закрыть запущенную сессию браузера?",
+                ["CloseSessionDialogContent"] = "Все окна этой сессии браузера будут закрыты. Несохранённые данные могут быть потеряны. Продолжить?",
+                ["CloseSessionConfirm"] = "Закрыть и перезапустить",
+                ["Cancel"] = "Отмена",
+                ["ForceCloseDialogTitle"] = "Принудительно закрыть браузер?",
+                ["ForceCloseDialogContent"] = "Браузер всё ещё запущен и не закрылся штатно. Принудительное закрытие немедленно удалит все несохранённые данные. Принудительно закрыть все соответствующие окна?",
+                ["ForceCloseConfirm"] = "Закрыть принудительно",
+                ["CannotRestartRunningChrome"] = "Браузер запущен и не может быть безопасно перезапущен. Обнаружена другая сессия, другой профиль или посторонний процесс. Закройте браузер вручную.",
+                ["CloseChromeFailed"] = "Не удалось закрыть запущенную сессию браузера. Закройте все окна браузера вручную.",
+                ["DetectedBrowsers"] = "Обнаруженные браузеры",
+                ["NoBrowsersFound"] = "Поддерживаемые браузеры не найдены",
+                ["NoBrowsersFoundHint"] = "Установите поддерживаемый браузер на базе Chromium или проверьте путь к его установке.",
+                ["BrowserDiscoveryComplete"] = "Поиск браузеров завершён",
+                ["CompatibleBrowserCount"] = "Совместимо: {0} из {1}",
+                ["BrowserLocationsInCards"] = "Пути установки и результаты анализа показаны ниже.",
+                ["BrowserLaunchWithMv2"] = "Запустить с MV2",
+                ["BrowserCreateShortcut"] = "Создать ярлык на рабочем столе",
+                ["BrowserOpenNormally"] = "Открыть как обычно",
+                ["BrowserAnalysisError"] = "Ошибка анализа",
+                ["BrowserUnsupported"] = "Для этой установки не найден проверенный безопасный патч.",
+                ["BrowserProcessClosed"] = "Браузер не запущен",
+                ["BrowserProcessRunning"] = "Браузер запущен (процессов: {0})",
+                ["BrowserProcessUnknown"] = "Некоторые процессы браузера не удалось идентифицировать.",
+                ["NoBrowserProcessesRunning"] = "Процессы поддерживаемых браузеров не запущены",
+                ["TotalRunningProcesses"] = "Запущено процессов браузеров: {0}",
+                ["MultiBrowserHint"] = "У каждого браузера свой ярлык запуска с MV2. Оригинальные файлы браузера не изменяются."
             }
         };
 
@@ -263,6 +358,11 @@ internal static class LocalizationService
         if (language.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
         {
             return SimplifiedChinese;
+        }
+
+        if (language.StartsWith("ru", StringComparison.OrdinalIgnoreCase))
+        {
+            return Russian;
         }
 
         return English;

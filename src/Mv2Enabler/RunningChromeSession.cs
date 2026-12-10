@@ -15,72 +15,262 @@ internal sealed record ChromeSessionInspection(ChromeSessionState State, int? Pr
 
 internal static class RunningChromeSession
 {
-    internal static ChromeSessionInspection Inspect(ChromeInstallation installation, IReadOnlyList<string> arguments)
+    internal static string? LastInspectionFailure { get; private set; }
+    internal static string? LastPatchFailure { get; private set; }
+    internal static string? LastOpenFailure { get; private set; }
+    internal static ChromeSessionInspection Inspect(
+    ChromeInstallation installation,
+    IReadOnlyList<string> arguments)
     {
+        LastInspectionFailure = null;
+
+        ChromeSessionInspection Unknown(string reason)
+        {
+            LastInspectionFailure = reason;
+            return new(ChromeSessionState.Unknown);
+        }
+
         using var scope = ChromeProcessScope.Capture(installation.ExecutablePath);
         var processes = scope.Processes;
+
         try
         {
-            if (scope.IsClear) return new(ChromeSessionState.NoChrome);
-            if (scope.UnidentifiedCount != 0) return new(ChromeSessionState.Unknown);
-            if (!IsBrowserRoot(arguments) || UserDataDirectory(arguments) is not { } directory)
-                return new(ChromeSessionState.Unknown);
+            if (scope.IsClear)
+                return new(ChromeSessionState.NoChrome);
+
+            if (scope.UnidentifiedCount != 0)
+            {
+                return Unknown(
+                    $"Cannot identify {scope.UnidentifiedCount} browser process(es).");
+            }
+
+            if (!IsBrowserRoot(arguments))
+                return Unknown("Launcher arguments contain a child-process type.");
+
+            var directory = UserDataDirectory(arguments, installation);
+
+            if (directory is null)
+                return Unknown("Cannot resolve the selected browser profile directory.");
+
             var executable = installation.ExecutablePath;
             ChromeSessionInspection? result = null;
             var children = new List<Process>();
+
             foreach (var process in processes)
             {
-                if (process.HasExited) continue;
-                var handle = NativeMethods.OpenProcess(NativeMethods.ProcessQueryLimitedInformation, false, (uint)process.Id);
+                if (process.HasExited)
+                    continue;
+
+                var handle = NativeMethods.OpenProcess(
+                    NativeMethods.ProcessQueryLimitedInformation,
+                    false,
+                    (uint)process.Id);
+
                 if (handle == IntPtr.Zero)
                 {
-                    if (process.HasExited) continue;
-                    return new(ChromeSessionState.Unknown);
+                    if (process.HasExited)
+                        continue;
+
+                    return Unknown(
+                        $"OpenProcess failed for PID {process.Id}. " +
+                        $"Win32 error: {Marshal.GetLastWin32Error()}.");
                 }
+
                 try
                 {
                     var commandLine = ReadCommandLine(handle);
+
                     if (commandLine is null)
                     {
-                        if (process.HasExited) continue;
-                        return new(ChromeSessionState.Unknown);
+                        if (process.HasExited)
+                            continue;
+
+                        return Unknown(
+                            $"Cannot read command line of PID {process.Id}.");
                     }
-                    var runningArguments = ParseCommandLine(commandLine).Skip(1).ToArray();
-                    if (!IsBrowserRoot(runningArguments)) { children.Add(process); continue; }
+
+                    var runningArguments =
+                        ParseCommandLine(commandLine).Skip(1).ToArray();
+
+                    if (!IsBrowserRoot(runningArguments))
+                    {
+                        children.Add(process);
+                        continue;
+                    }
+
+                    if (result is not null)
+                        return Unknown("Multiple browser root processes were detected.");
+
+                    if (!IsCurrentUserSession(process, handle))
+                    {
+                        return Unknown(
+                            $"PID {process.Id} does not belong to the current user session.");
+                    }
+
                     var path = new StringBuilder(32768);
                     var size = (uint)path.Capacity;
-                    if (result is not null || !IsCurrentUserSession(process, handle) ||
-                        !NativeMethods.QueryFullProcessImageNameW(handle, 0, path, ref size) ||
-                        !Path.GetFullPath(path.ToString()).Equals(Path.GetFullPath(executable), StringComparison.OrdinalIgnoreCase) ||
-                        !directory.Equals(UserDataDirectory(runningArguments), StringComparison.OrdinalIgnoreCase))
-                        return new(ChromeSessionState.Unknown);
-                    var module = process.Modules.Cast<ProcessModule>().FirstOrDefault(item =>
-                        item.ModuleName.Equals("chrome.dll", StringComparison.OrdinalIgnoreCase));
-                    if (module is null) return new(ChromeSessionState.Unknown);
-                    var report = AnalysisService.Analyze(ChromeInstallationFinder.Find(executable, module.FileName));
-                    if (!report.Success || report.Target is not { State: PatchState.Original } target)
-                        return new(ChromeSessionState.Unknown);
-                    var readHandle = NativeMethods.OpenProcess(NativeMethods.ProcessVmRead, false, (uint)process.Id);
-                    if (readHandle == IntPtr.Zero) return new(ChromeSessionState.Unknown);
+
+                    if (!NativeMethods.QueryFullProcessImageNameW(
+                        handle, 0, path, ref size))
+                    {
+                        return Unknown(
+                            $"Cannot read executable path of PID {process.Id}. " +
+                            $"Win32 error: {Marshal.GetLastWin32Error()}.");
+                    }
+
+                    var actualExecutable = Path.GetFullPath(path.ToString());
+
+                    if (!actualExecutable.Equals(
+                        Path.GetFullPath(executable),
+                        StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Unknown(
+                            $"PID {process.Id} uses another executable: {actualExecutable}");
+                    }
+
+                    var actualDirectory =
+                        UserDataDirectory(runningArguments, installation);
+
+                    if (actualDirectory is null ||
+                        !directory.Equals(
+                            actualDirectory,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Unknown(
+                            $"Profile mismatch for PID {process.Id}. " +
+                            $"Expected: {directory}; actual: {actualDirectory ?? "<unknown>"}.");
+                    }
+
+                    var module = process.Modules
+                        .Cast<ProcessModule>()
+                        .FirstOrDefault(item =>
+                            item.ModuleName.Equals(
+                                installation.ModuleName,
+                                StringComparison.OrdinalIgnoreCase));
+
+                    if (module is null)
+                    {
+                        return Unknown(
+                            $"Module {installation.ModuleName} was not found in PID {process.Id}.");
+                    }
+
+                    var loadedInstallation =
+                        ChromeInstallationFinder.Find(executable, module.FileName);
+
+                    var report = AnalysisService.Analyze(loadedInstallation);
+
+                    if (!report.Success ||
+                        report.Target is not { State: PatchState.Original } target)
+                    {
+                        return Unknown(
+                            $"Static analysis of loaded module failed: {module.FileName}");
+                    }
+
+                    var readHandle = NativeMethods.OpenProcess(
+                        NativeMethods.ProcessVmRead,
+                        false,
+                        (uint)process.Id);
+
+                    if (readHandle == IntPtr.Zero)
+                    {
+                        return Unknown(
+                            $"Cannot read memory of PID {process.Id}. " +
+                            $"Win32 error: {Marshal.GetLastWin32Error()}.");
+                    }
+
                     try
                     {
-                        result = new(ClassifyPatchSet(target, rva => ReadModuleByte(readHandle, module, rva)),
-                            process.Id, process.StartTime.ToUniversalTime().Ticks);
+                        var edits = ChromeDebugLauncher.GetEdits(target);
+
+                        var observed = edits
+                            .Select(edit => (
+                                Edit: edit,
+                                Value: ReadModuleByte(readHandle, module, edit.PatchRva)))
+                            .ToArray();
+
+                        var patchState = ClassifyPatchSet(
+                            target,
+                            rva => observed
+                                .FirstOrDefault(item => item.Edit.PatchRva == rva)
+                                .Value);
+
+                        if (patchState == ChromeSessionState.Unknown)
+                        {
+                            var invalidBytes = observed
+                                .Where(item =>
+                                    item.Value is null ||
+                                    (item.Value.Value != item.Edit.ExpectedByte &&
+                                     item.Value.Value != item.Edit.ReplacementByte))
+                                .Select(item =>
+                                    $"RVA 0x{item.Edit.PatchRva:X}: " +
+                                    $"actual={(item.Value.HasValue ? item.Value.Value.ToString("X2") : "unreadable")}, " +
+                                    $"expected=0x{item.Edit.ExpectedByte:X2}, " +
+                                    $"replacement=0x{item.Edit.ReplacementByte:X2}");
+
+                            return Unknown(
+                                "RAM patch bytes do not match the expected values: " +
+                                string.Join("; ", invalidBytes));
+                        }
+
+                        result = new(
+                            patchState,
+                            process.Id,
+                            process.StartTime.ToUniversalTime().Ticks);
                     }
-                    finally { _ = NativeMethods.CloseHandle(readHandle); }
+                    finally
+                    {
+                        _ = NativeMethods.CloseHandle(readHandle);
+                    }
                 }
-                finally { _ = NativeMethods.CloseHandle(handle); }
+                finally
+                {
+                    _ = NativeMethods.CloseHandle(handle);
+                }
             }
-            if (result?.ProcessId is not { } rootId) return new(ChromeSessionState.Unknown);
+
+            if (result?.ProcessId is not { } rootId)
+            {
+                using var remaining =
+                    ChromeProcessScope.Capture(executable);
+
+                if (remaining.IsClear ||
+                    (remaining.UnidentifiedCount == 0 && children.Count > 0))
+                {
+                    return new(ChromeSessionState.NoChrome);
+                }
+
+                return Unknown(
+                    "No browser root process was found, but unidentified processes remain.");
+            }
+
             var parents = ChromeProcessScope.ReadProcessParents();
+
             foreach (var child in children)
             {
-                if (!child.HasExited && (child.StartTime.ToUniversalTime().Ticks < result.StartTimeUtcTicks ||
-                    !ChromeProcessScope.IsDescendant(child.Id, rootId, parents))) return new(ChromeSessionState.Unknown);
+                if (child.HasExited)
+                    continue;
+
+                if (child.StartTime.ToUniversalTime().Ticks < result.StartTimeUtcTicks)
+                {
+                    return Unknown(
+                        $"Child PID {child.Id} started before the detected browser root.");
+                }
+
+                if (!ChromeProcessScope.IsDescendant(child.Id, rootId, parents))
+                {
+                    return Unknown(
+                        $"PID {child.Id} is not a descendant of browser root PID {rootId}.");
+                }
             }
+
             return result;
         }
-        catch (Exception error) when (ChromeProcessScope.IsInspectionFailure(error)) { return new(ChromeSessionState.Unknown); }
+        catch (Exception error) when (
+            ChromeProcessScope.IsInspectionFailure(error))
+        {
+            return Unknown(
+                $"Inspection exception: {error.GetType().Name}: {error.Message}");
+        }
     }
 
     private static bool IsCurrentUserSession(Process process, IntPtr handle)
@@ -166,32 +356,113 @@ internal static class RunningChromeSession
     }
 
     // Read-only inspection: never repair or patch an arbitrary running Chrome process.
-    internal static bool TryOpenPatchedWindow(ChromeInstallation installation, IReadOnlyList<string> arguments)
+    internal static bool TryOpenPatchedWindow(
+        ChromeInstallation installation,
+        IReadOnlyList<string> arguments)
     {
-        if (!IsBrowserRoot(arguments)) return false;
-        using var scope = ChromeProcessScope.Capture(installation.ExecutablePath);
-        var processes = scope.Processes;
-        try
+        LastOpenFailure = null;
+        if (!IsBrowserRoot(arguments))
         {
-            if (scope.IsClear || scope.UnidentifiedCount != 0) return false;
-            var executable = installation.ExecutablePath;
-            var requestedDirectory = UserDataDirectory(arguments);
-            if (requestedDirectory is null) return false;
-            foreach (var process in processes)
-            {
-                if (TryOpen(process, executable, requestedDirectory, arguments)) return true;
-            }
+            LastOpenFailure = "Invalid browser root arguments.";
             return false;
         }
-        catch (Exception error) when (ChromeProcessScope.IsInspectionFailure(error))
+
+        // Inspect is the single source of truth for the live process state.
+        var expected = Inspect(installation, arguments);
+        if (expected.State != ChromeSessionState.Patched || expected.ProcessId is not { } expectedPid)
         {
+            LastOpenFailure = $"Expected Patched, detected {expected.State}. " +
+                              $"{LastInspectionFailure}";
+            return false;
+        }
+
+        try
+        {
+            using var root = Process.GetProcessById(expectedPid);
+            if (root.HasExited || root.StartTime.ToUniversalTime().Ticks != expected.StartTimeUtcTicks)
+            {
+                LastOpenFailure = "The verified browser process exited or its identity changed.";
+                return false;
+            }
+
+            var report = AnalysisService.Analyze(installation);
+
+            var start = new ProcessStartInfo(installation.ExecutablePath)
+            {
+                UseShellExecute = false,
+                WorkingDirectory = Path.GetDirectoryName(
+                    installation.ExecutablePath)!
+            };
+            start.ArgumentList.Add("--new-window");
+            foreach (var argument in arguments)
+                start.ArgumentList.Add(argument);
+
+            using var activation = Process.Start(start);
+            if (activation is null)
+            {
+                LastOpenFailure = "Could not start the new-window activation process.";
+                return false;
+            }
+
+            if (!activation.WaitForExit(5000))
+            {
+                if (!activation.HasExited)
+                {
+                    activation.Kill(entireProcessTree: true);
+                    activation.WaitForExit(5000);
+                }
+
+                LastOpenFailure = "The browser did not hand off the new-window request within 5 seconds.";
+                return false;
+            }
+
+            if (activation.ExitCode != 0)
+            {
+                LastOpenFailure = $"The new-window activation process exited with code {activation.ExitCode}.";
+                return false;
+            }
+
+            if (report.Success && report.Target is not null)
+            {
+                BrowserInstanceHelper.WatchAndPatchAllBrowserProcesses(
+                    installation,
+                    report.Target,
+                    installation.DllPath,
+                    TimeSpan.FromMilliseconds(600));
+            }
+
+            ChromeSessionInspection after = new(ChromeSessionState.Unknown);
+            var deadline = Stopwatch.StartNew();
+            while (deadline.Elapsed < TimeSpan.FromSeconds(2))
+            {
+                after = Inspect(installation, arguments);
+                if (after.State == ChromeSessionState.Patched)
+                {
+                    return true;
+                }
+
+                Thread.Sleep(100);
+            }
+
+            LastOpenFailure = $"The patched browser process could not be verified after activation. " +
+                              $"State: {after.State}. {LastInspectionFailure}";
+            return false;
+        }
+        catch (Exception error) when (
+            ChromeProcessScope.IsInspectionFailure(error))
+        {
+            LastOpenFailure = $"{error.GetType().Name}: {error.Message}";
             return false;
         }
     }
 
-    private static bool TryOpen(Process process, string executable, string requestedDirectory,
-        IReadOnlyList<string> arguments)
+    private static bool TryOpen(
+    Process process,
+    ChromeInstallation installation,
+    string requestedDirectory,
+    IReadOnlyList<string> arguments)
     {
+        var executable = installation.ExecutablePath;
         var handle = NativeMethods.OpenProcess(
             NativeMethods.ProcessVmRead | NativeMethods.ProcessQueryLimitedInformation, false, (uint)process.Id);
         if (handle == IntPtr.Zero) return false;
@@ -206,16 +477,23 @@ internal static class RunningChromeSession
             if (commandLine is null) return false;
             var runningArguments = ParseCommandLine(commandLine).Skip(1).ToArray();
             if (!IsBrowserRoot(runningArguments) ||
-                !requestedDirectory.Equals(UserDataDirectory(runningArguments), StringComparison.OrdinalIgnoreCase))
+                !requestedDirectory.Equals(
+    UserDataDirectory(runningArguments, installation),
+    StringComparison.OrdinalIgnoreCase))
                 return false;
 
             var module = process.Modules.Cast<ProcessModule>().FirstOrDefault(item =>
-                item.ModuleName.Equals("chrome.dll", StringComparison.OrdinalIgnoreCase));
+                item.ModuleName.Equals(
+    installation.ModuleName,
+    StringComparison.OrdinalIgnoreCase));
             if (module is null) return false;
             // Chrome may have updated on disk. Analyze the DLL actually loaded by this session,
             // not the newest installed version's RVAs. Missing/unsupported old DLLs fail closed.
-            var installation = ChromeInstallationFinder.Find(executable, module.FileName);
-            var report = AnalysisService.Analyze(installation);
+            var loadedInstallation = ChromeInstallationFinder.Find(
+    executable,
+    module.FileName);
+
+            var report = AnalysisService.Analyze(loadedInstallation);
             if (!report.Success || report.Target is not { State: PatchState.Original } target) return false;
             byte? ReadByte(int rva)
             {
@@ -226,8 +504,11 @@ internal static class RunningChromeSession
             }
             if (!IsPatchSetApplied(target, ReadByte) || process.HasExited) return false;
 
-            var start = new ProcessStartInfo(executable) { UseShellExecute = false,
-                WorkingDirectory = Path.GetDirectoryName(executable)! };
+            var start = new ProcessStartInfo(executable)
+            {
+                UseShellExecute = false,
+                WorkingDirectory = Path.GetDirectoryName(executable)!
+            };
             start.ArgumentList.Add("--new-window");
             foreach (var argument in arguments) start.ArgumentList.Add(argument);
             using var activation = Process.Start(start);
@@ -264,25 +545,69 @@ internal static class RunningChromeSession
     private static string SwitchText(string argument) => argument.StartsWith("--", StringComparison.Ordinal)
         ? argument[2..] : argument.StartsWith('-') || argument.StartsWith('/') ? argument[1..] : "";
 
-    internal static string? UserDataDirectory(IReadOnlyList<string> arguments)
+    internal static string? UserDataDirectory(
+    IReadOnlyList<string> arguments)
+    => UserDataDirectory(arguments, null);
+
+    internal static string? UserDataDirectory(
+        IReadOnlyList<string> arguments,
+        ChromeInstallation? installation)
     {
         string? directory = null;
+
         for (var index = 0; index < arguments.Count; index++)
         {
             var argument = arguments[index];
-            if (argument == "--") break;
+
+            if (argument == "--")
+                break;
+
             argument = SwitchText(argument);
-            if (argument.StartsWith("user-data-dir=", StringComparison.OrdinalIgnoreCase))
+
+            if (argument.StartsWith(
+                "user-data-dir=",
+                StringComparison.OrdinalIgnoreCase))
+            {
                 directory = argument["user-data-dir=".Length..];
-            else if (argument.Equals("user-data-dir", StringComparison.OrdinalIgnoreCase))
-                directory = ++index < arguments.Count ? arguments[index] : "";
+            }
+            else if (argument.Equals(
+                "user-data-dir",
+                StringComparison.OrdinalIgnoreCase))
+            {
+                directory = ++index < arguments.Count
+                    ? arguments[index]
+                    : "";
+            }
         }
-        directory ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Google", "Chrome", "User Data");
-        // The other process's working directory is unknown; relative paths cannot prove a match.
-        if (!Path.IsPathFullyQualified(directory)) return null;
-        try { return Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)); }
-        catch (Exception error) when (error is ArgumentException or NotSupportedException or IOException) { return null; }
+
+        var localAppData = Environment.GetFolderPath(
+            Environment.SpecialFolder.LocalApplicationData);
+
+        if (directory is null)
+        {
+            directory = installation is null
+                ? BrowserProviderRegistry
+                    .GetById("chrome")
+                    .GetDefaultUserDataDirectory()
+                : installation.Provider.GetDefaultUserDataDirectory(
+                    installation.ExecutablePath);
+        }
+
+        if (!Path.IsPathFullyQualified(directory))
+            return null;
+
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(
+                Path.GetFullPath(directory));
+        }
+        catch (Exception error) when (
+            error is ArgumentException or
+            NotSupportedException or
+            IOException)
+        {
+            return null;
+        }
     }
 
     internal static string[] ParseCommandLine(string commandLine)
@@ -317,4 +642,118 @@ internal static class RunningChromeSession
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
+    internal static bool TryPatchUnpatchedSession(
+    ChromeInstallation installation,
+    IReadOnlyList<string> arguments,
+    ChromeSessionInspection expectedSession)
+    {
+        LastPatchFailure = null;
+
+        bool Fail(string reason)
+        {
+            LastPatchFailure = reason;
+            return false;
+        }
+
+        if (expectedSession.State != ChromeSessionState.Unpatched ||
+            expectedSession.ProcessId is not { } expectedPid)
+        {
+            return Fail("The expected session is not an identified unpatched browser.");
+        }
+
+        try
+        {
+            using var root = Process.GetProcessById(expectedPid);
+
+            if (root.HasExited ||
+                root.StartTime.ToUniversalTime().Ticks != expectedSession.StartTimeUtcTicks)
+            {
+                return Fail("The browser process exited or its identity changed.");
+            }
+
+            // We check the session again right before writing.
+            var current = Inspect(installation, arguments);
+
+            if (current.State != ChromeSessionState.Unpatched ||
+                current.ProcessId != expectedPid ||
+                current.StartTimeUtcTicks != expectedSession.StartTimeUtcTicks)
+            {
+                return Fail(
+                    $"Session changed before patching. Current state: {current.State}. " +
+                    LastInspectionFailure);
+            }
+
+            var module = root.Modules
+                .Cast<ProcessModule>()
+                .FirstOrDefault(item =>
+                    item.ModuleName.Equals(
+                        installation.ModuleName,
+                        StringComparison.OrdinalIgnoreCase));
+
+            if (module is null)
+                return Fail($"Could not find {installation.ModuleName} in PID {expectedPid}.");
+
+            if (ChromeProcessScope.ClassifyExecutable(
+                installation.DllPath,
+                module.FileName) != ExecutableMatch.Selected)
+            {
+                return Fail($"The loaded module path does not match the selected installation: {module.FileName}");
+            }
+
+            // We are analyzing specifically the DLL loaded by this instance.
+            var loadedInstallation = ChromeInstallationFinder.Find(
+                installation.ExecutablePath,
+                module.FileName);
+
+            var report = AnalysisService.Analyze(loadedInstallation);
+
+            if (!report.Success ||
+                report.Target is not { State: PatchState.Original } target)
+            {
+                return Fail("Static analysis did not approve the loaded browser DLL.");
+            }
+
+            // Protect against DLL swapping between analysis and patching.
+            using var image = new FileStream(
+                module.FileName,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read);
+
+            ChromeDebugLauncher.VerifyImageIdentity(image, target);
+
+            var patchedIds = ChromeDebugLauncher.PatchExistingChromeProcesses(
+                target,
+                root,
+                module.FileName);
+
+            if (!patchedIds.Contains(expectedPid))
+            {
+                return Fail(
+                    $"The patch could not be verified in the main browser process PID {expectedPid}. " +
+                    $"Processes patched: {string.Join(", ", patchedIds)}.");
+            }
+
+            // Verify the result by reading the memory again.
+            var verification = Inspect(installation, arguments);
+
+            if (verification.State != ChromeSessionState.Patched ||
+                verification.ProcessId != expectedPid ||
+                verification.StartTimeUtcTicks != expectedSession.StartTimeUtcTicks)
+            {
+                return Fail(
+                    $"Post-patch verification failed. State: {verification.State}. " +
+                    LastInspectionFailure);
+            }
+
+            return true;
+        }
+        catch (Exception error) when (
+            ChromeProcessScope.IsInspectionFailure(error))
+        {
+            return Fail($"{error.GetType().Name}: {error.Message}");
+        }
+    }
+
 }
+
