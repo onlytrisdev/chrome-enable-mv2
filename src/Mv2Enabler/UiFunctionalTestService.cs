@@ -17,6 +17,8 @@ internal sealed record UiFunctionalTestResult(
     string ExtensionManagerState,
     string ExtensionsPageText,
     bool TemporaryProfileRemoved,
+    BlockingCheck? InitialBlocking,
+    BlockingCheck? RestartBlocking,
     string Message);
 
 internal static class UiFunctionalTestService
@@ -25,7 +27,8 @@ internal static class UiFunctionalTestService
         ChromeInstallation installation,
         PatchTarget target,
         string extensionPath,
-        TimeSpan timeout)
+        TimeSpan timeout,
+        bool verifyBlocking = false)
     {
         extensionPath = Path.GetFullPath(extensionPath);
         var manifestPath = Path.Combine(extensionPath, "manifest.json");
@@ -54,6 +57,8 @@ internal static class UiFunctionalTestService
         var extensionManagerState = string.Empty;
         var extensionsPageText = string.Empty;
         var removed = false;
+        BlockingCheck? initialBlocking = null;
+        BlockingCheck? restartBlocking = null;
         try
         {
             launch = ChromeDebugLauncher.Launch(
@@ -75,7 +80,8 @@ internal static class UiFunctionalTestService
             var initialPage = lastTargets.FirstOrDefault(item =>
                 string.Equals(item.Type, "page", StringComparison.OrdinalIgnoreCase) &&
                 item.WebSocketDebuggerUrl is not null);
-            if (initialPage?.WebSocketDebuggerUrl is not null)
+            if (initialPage?.WebSocketDebuggerUrl is not null &&
+                !lastTargets.Any(item => item.Url == "chrome://extensions/"))
             {
                 ChromeDevTools.Navigate(initialPage.WebSocketDebuggerUrl, "chrome://extensions/");
             }
@@ -124,22 +130,12 @@ internal static class UiFunctionalTestService
             );
             extensionsPageText = pageTextResponse.GetRawText();
 
-            var extensionDeadline = Stopwatch.StartNew();
-            while (extensionDeadline.Elapsed < TimeSpan.FromSeconds(12) && extensionTarget is null)
-            {
-                extensionTarget = ChromeDevTools.GetTargets(port).FirstOrDefault(item =>
-                    item.Url is not null &&
-                    Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) &&
-                    string.Equals(uri.Scheme, "chrome-extension", StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(uri.Host, expectedId, StringComparison.OrdinalIgnoreCase));
-                if (extensionTarget is null)
-                {
-                    Thread.Sleep(200);
-                }
-            }
-
+            extensionTarget = WaitForBackground(port, expectedId, verifyBlocking);
             if (extensionTarget is not null)
             {
+                if (verifyBlocking)
+                    initialBlocking = BlockingCheck.RunAsync(port, extensionTarget).GetAwaiter().GetResult();
+
                 StopBrowserForRestart(browser);
                 browser.Dispose();
                 browser = null;
@@ -163,19 +159,9 @@ internal static class UiFunctionalTestService
                     timeout);
                 browser = Process.GetProcessById(checked((int)restartLaunch.ProcessId));
                 var restartPort = ChromeDevTools.WaitForPort(profilePath, browser, TimeSpan.FromSeconds(10));
-                var restartDeadline = Stopwatch.StartNew();
-                while (restartDeadline.Elapsed < TimeSpan.FromSeconds(12) && restartExtensionTarget is null)
-                {
-                    restartExtensionTarget = ChromeDevTools.GetTargets(restartPort).FirstOrDefault(item =>
-                        item.Url is not null &&
-                        Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) &&
-                        string.Equals(uri.Scheme, "chrome-extension", StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(uri.Host, expectedId, StringComparison.OrdinalIgnoreCase));
-                    if (restartExtensionTarget is null)
-                    {
-                        Thread.Sleep(200);
-                    }
-                }
+                restartExtensionTarget = WaitForBackground(restartPort, expectedId, verifyBlocking);
+                if (verifyBlocking && restartExtensionTarget is not null)
+                    restartBlocking = BlockingCheck.RunAsync(restartPort, restartExtensionTarget).GetAwaiter().GetResult();
             }
         }
         finally
@@ -219,7 +205,8 @@ internal static class UiFunctionalTestService
             removed = !Directory.Exists(profilePath);
         }
 
-        var success = extensionTarget is not null && restartExtensionTarget is not null;
+        var success = extensionTarget is not null && restartExtensionTarget is not null &&
+            (!verifyBlocking || (initialBlocking?.Passed == true && restartBlocking?.Passed == true));
         return new UiFunctionalTestResult(
             success,
             launch.ProcessId,
@@ -235,11 +222,46 @@ internal static class UiFunctionalTestService
             extensionManagerState,
             extensionsPageText,
             removed,
+            initialBlocking,
+            restartBlocking,
             success
-                ? "Chrome loaded the exact MV2 test extension, then preserved and restarted its background page after a full browser restart."
+                ? verifyBlocking ? "The MV2 extension blocked only the test request before and after a full restart."
+                    : "Chrome loaded the exact MV2 test extension, then preserved and restarted its background page after a full browser restart."
+                : restartExtensionTarget is not null ? "The background page persisted, but request blocking was not verified in both sessions."
                 : extensionTarget is null
-                    ? "The folder dialog completed, but the expected MV2 extension background target did not appear."
-                    : "Chrome loaded the MV2 extension initially, but its background page did not return after restarting the same profile.");
+                    ? "The expected MV2 background page did not become ready after installation."
+                    : "The MV2 background page did not become ready after restarting the same profile.");
+    }
+
+    internal static DevToolsTarget? SelectBackground(IEnumerable<DevToolsTarget> targets, string expectedId) =>
+        targets.FirstOrDefault(item => item.Type == "background_page" &&
+            Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) &&
+            uri.Scheme == "chrome-extension" && uri.Host.Equals(expectedId, StringComparison.OrdinalIgnoreCase));
+
+    private static DevToolsTarget? WaitForBackground(int port, string expectedId, bool verifyBlocking)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < TimeSpan.FromSeconds(12))
+        {
+            var match = SelectBackground(ChromeDevTools.GetTargets(port), expectedId);
+            if (match?.WebSocketDebuggerUrl is { } socket)
+            {
+                // Chrome can publish the target before its initial context is replaced.
+                // Re-resolve it only for this read-only readiness probe, never replay a click/request.
+                try
+                {
+                    var expression = "globalThis.chrome?.runtime?.getManifest?.().manifest_version === 2" +
+                        (verifyBlocking ? " && globalThis.mv2BlockingReady === true" : "");
+                    var response = ChromeDevTools.Evaluate(socket, expression);
+                    if (response.GetProperty("result").GetProperty("result").GetProperty("value").GetBoolean())
+                        return match;
+                }
+                catch (DevToolsContextLostException) { }
+                catch (System.Net.WebSockets.WebSocketException) { }
+            }
+            Thread.Sleep(200);
+        }
+        return null;
     }
 
     private static void StopBrowserForRestart(Process browser)

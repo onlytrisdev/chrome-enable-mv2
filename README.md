@@ -15,7 +15,7 @@ Version `3.13.0` introduced bounded CFG/data-flow validation instead of startup 
 - First analysis of a changed DLL runs the local decoder/validator. Later invocations reuse the plan only after a full streaming DLL SHA-256 check, resource-pack identity check and verification of every planned original byte.
 - Cache files are stored in `%LOCALAPPDATA%\ChromeMv2Launcher\analysis-cache`, protected for the current Windows user with DPAPI and published atomically. Damaged, incompatible or inaccessible caches trigger normal analysis; only successful original-image plans are saved.
 - A changed DLL, English resource pack, or analysis engine invalidates the cache. File timestamps alone are never trusted. The DLL is re-hashed and pinned before launch so stale GUI results cannot authorize a replacement image.
-- The GUI distinguishes automatic discovery from a verified cache hit in Vietnamese, English and Simplified Chinese. CLI JSON exposes `CacheHit` and `AnalysisMilliseconds`; use `mv2ctl analyze --no-cache --json` to force discovery without reading or writing the cache.
+- The GUI distinguishes automatic discovery from a verified cache hit in Vietnamese, English, Simplified Chinese, and Russian. CLI JSON exposes `CacheHit` and `AnalysisMilliseconds`; use `mv2ctl analyze --no-cache --json` to force discovery without reading or writing the cache.
 - The offset cache is separate from GitHub application-update checking. A cache hit avoids code scanning, not the short online release check.
 
 See [the bounded semantic engine and test evidence](docs/automatic-offsets.md).
@@ -42,9 +42,25 @@ When Chrome is already running and no update was found, both the one-click short
 
 **Close and restart unpatched Chrome** is off by default. Enable it in the GUI (use `--show-ui` if necessary); the preference is saved per user and also applies to the one-click shortcut. Each restart requires confirmation. The launcher first verifies the complete original-byte patch set, executable, Windows user/session, and user-data directory; partial, unsupported, inaccessible, or unrelated sessions are not closed. Normal window closure is tried first. Background Chrome or a cancelled unload prompt requires a separate **Force close** confirmation, with **Cancel** as the default. Unsaved work may be lost; cancelling either dialog does not force termination. All windows/profiles sharing that browser session are affected. The consent is bound to the process ID and creation time, and the current on-disk Chrome is analyzed before closing and again before relaunching. The final launch guard still requires all Chrome processes to be gone.
 
-The GUI supports Vietnamese, English, and Simplified Chinese. It selects the Windows UI language on first run and persists the user's choice under `%LOCALAPPDATA%\ChromeMv2Launcher`.
+The GUI supports Vietnamese, English, Simplified Chinese, and Russian (Русский). It selects the Windows UI language on first run and persists the user's choice under `%LOCALAPPDATA%\ChromeMv2Launcher`.
 
 ![WinUI 3 GUI Launcher](docs/screenshots/gui-en.png)
+
+### Chrome profiles and MV2
+
+Open **Chrome profiles and MV2** to read saved extension settings and inspect the current Chrome session on demand. Select a folder such as `Profile 2`, then launch normally, launch with MV2, or create a desktop shortcut. **Let Chrome choose** is not the same as selecting `Default`: it keeps Chrome's normal profile selection and checks all eligible profiles for recovery. Explicit selection limits recovery to that profile. Restarting a shared Chrome session can still close all its windows.
+
+- The scan reads `Secure Preferences` first, then nonduplicate entries from `Preferences`. It does not change either file. Profiles with unreadable or malformed data show incomplete results. Linked profile folders are excluded. Entries without a recorded manifest version or an unsupported-manifest reason are not assumed to be MV2.
+- A saved disable reason is not proof of runtime behavior. Other disable reasons are preserved. Choose **Rescan** after changing extensions or restarting Chrome.
+- **Copy report** copies only version numbers, analysis and session states, and aggregate counts. It does not upload anything. The separate technical details and `analyze --json` output can include local paths.
+- Shortcuts persist only the explicit data directory and profile, never transient URLs or debug switches. A short suffix distinguishes custom data directories. Existing profile links targeting this launcher are retargeted during an in-app update. Opening the launcher without a shortcut does not remember the previous selection.
+
+```powershell
+.\ChromeMv2Launcher.exe --show-ui -- "--profile-directory=Profile 2"
+.\mv2ctl.exe diagnose --json -- "--user-data-dir=E:\Chrome lab" "--profile-directory=Profile 2"
+```
+
+Use an absolute data directory and a single profile folder name. `diagnose` prints a redacted JSON snapshot even when Chrome is missing. Exit codes: 0 = report complete (check its analysis state), 2 = incomplete profile data or unavailable analysis, 1 = invalid input or no report.
 
 ### CLI
 
@@ -86,7 +102,9 @@ The patch engine lives in `src\Mv2Enabler.Core`; both the CLI and WinUI 3 app re
 
 The automated smoke test creates a uniquely named profile below `%TEMP%\mv2ctl-smoke`, launches headless Chrome, applies and verifies the RAM patch, confirms Chrome remains alive, stops only the process tree it created, and removes that temporary profile.
 
-The functional UI test uses Chrome's normal **Load unpacked** workflow, selects `test-extension`, and requires a DevTools target whose `chrome-extension://` host exactly matches the ID derived from the test manifest's fixed public key. It then closes Chrome, launches the same temporary profile again through the RAM patcher, and requires the persistent MV2 background page to return. Its profile is uniquely named and removed afterward. The test briefly opens a Chrome window and restores the clipboard text it temporarily uses for the native folder picker.
+The functional UI test uses Chrome's normal **Load unpacked** workflow, selects `test-extension`, and requires a DevTools target whose `chrome-extension://` host exactly matches the ID derived from the test manifest's fixed public key. It then closes Chrome, launches the same temporary profile again through the RAM patcher, and requires the persistent MV2 background page to return. Its profile is uniquely named and removed afterward. The test opens Chrome briefly and sets the folder picker's text directly.
+
+To test actual request cancellation, run `mv2ctl functional-ui-test --extension .\test-extension --verify-blocking --json` with the bundled fixture and Chrome closed. Each session must load a loopback control page, return an explicit client-blocked error for a unique test URL, record the exact URL in the MV2 listener, and never deliver that request to the local server. The test repeats after restart. The optional check requires this fixture's listener, not an arbitrary extension. Use `scripts/test-gui-launch.ps1 -ProfilesOnly` to exercise profile selection, rescan, isolation and URL forwarding with temporary profiles. Run `scripts/test-profile-cli.ps1 -WithBrowser` to check redaction and compare the working blocker with a copy that still observes requests but does not cancel them. Both scripts accept explicit executable paths (`-LauncherPath` or `-CliPath`).
 
 After packaging, run `.\scripts\test-gui-launch.ps1` to verify automatic shortcut launch, manual launch, normal Chrome launch, windowless reuse with URL forwarding, explicit GUI access, and rejection of unpatched or mismatched-profile sessions. It uses temporary profiles and checks that the launcher exits while Chrome's DevTools endpoint remains available.
 

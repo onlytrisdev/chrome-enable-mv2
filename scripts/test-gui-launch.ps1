@@ -2,6 +2,7 @@
 param(
     [string]$LauncherPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'artifacts\win-x64-gui\ChromeMv2Launcher.exe'),
     [string]$UpdateFixturePath = '',
+    [switch]$ProfilesOnly,
     [switch]$WithForeignBrowser
 )
 
@@ -33,10 +34,11 @@ $languageBackup = if ($hadLanguage) { [System.IO.File]::ReadAllBytes($languagePa
 New-Item -ItemType Directory -Path (Split-Path -Parent $settingsPath) -Force | Out-Null
 [System.IO.File]::WriteAllText($settingsPath, 'disabled')
 
-function Start-TestGui([string]$Mode, [string]$Profile, [string]$Url = 'about:blank')
+function Start-TestGui([string]$Mode, [string]$Profile, [string]$Url = 'about:blank', [string]$DirectoryName = '')
 {
     $arguments = @('--', ('--user-data-dir="' + $Profile + '"'),
         '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', $Url)
+    if ($DirectoryName) { $arguments += '--profile-directory="' + $DirectoryName + '"' }
     if ($Mode -eq 'auto') { $arguments = @('--auto-launch') + $arguments }
     if ($Mode -eq 'show-ui') { $arguments = @('--show-ui') + $arguments }
     if ($Mode -eq 'direct') { $arguments = $arguments[1..($arguments.Count - 1)] }
@@ -59,6 +61,41 @@ function Find-Control([int]$ProcessId, [string]$AutomationId)
         if ($null -ne $control) { return $control }
     }
     return $null
+}
+
+function Select-TestChoice([System.Diagnostics.Process]$Gui, $combo, [string]$Name)
+{
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    $choice = $null
+    do {
+        $byName = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
+        $byPid = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $Gui.Id)
+        $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+            [System.Windows.Automation.TreeScope]::Children, $byPid)
+        foreach ($window in $windows) {
+            $choice = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $byName)
+            if ($choice) { break }
+        }
+        if (!$choice) { Start-Sleep -Milliseconds 100 }
+    } while (!$choice -and $timer.Elapsed.TotalSeconds -lt 10)
+    if (!$choice) { throw "Choice not found: $Name" }
+    $choice.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+}
+
+function Assert-ControlText([System.Diagnostics.Process]$Gui, [string]$AutomationId, [string]$Expected)
+{
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.Elapsed.TotalSeconds -lt 12)
+    {
+        if ($Gui.HasExited) { throw "Launcher exited while verifying $AutomationId." }
+        $control = Find-Control $Gui.Id $AutomationId
+        if ($control -and $control.Current.Name.Contains($Expected)) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Expected '$Expected' in $AutomationId; got '$($control.Current.Name)'."
 }
 
 function Invoke-TestButton([System.Diagnostics.Process]$Gui, [string]$AutomationId)
@@ -154,7 +191,7 @@ function Assert-CloseChromeError([System.Diagnostics.Process]$Gui)
         {
             $text = $bar.FindAll([System.Windows.Automation.TreeScope]::Descendants,
                 [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }
-            if (($text -join ' ') -match 'đóng hoàn toàn|Close every Chrome|完全关闭') { return }
+            if (($text -join ' ') -match 'đóng hoàn toàn|Close every Chrome|完全关闭|Закройте все окна Chrome') { return }
         }
         Start-Sleep -Milliseconds 100
     }
@@ -232,6 +269,76 @@ try
             -WindowStyle Hidden -RedirectStandardOutput (Join-Path $foreignDirectory 'fixture.log') -PassThru
         if ($foreignBrowser.WaitForExit(100)) { throw 'The foreign browser-name fixture exited early.' }
     }
+    # Select a real directory via UI Automation. Keep both the source and launched profile in the test root.
+    $profileRoot = Join-Path $testRoot 'picker with spaces'
+    $picked = Join-Path $profileRoot 'Profile 2'
+    New-Item -ItemType Directory -Path $picked, (Join-Path $profileRoot 'Default') | Out-Null
+    $otherPrefs = Join-Path $profileRoot 'Default\Preferences'
+    [IO.File]::WriteAllText($otherPrefs, '{}')
+    [IO.File]::WriteAllText((Join-Path $picked 'Preferences'),
+        '{"extensions":{"settings":{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":{"manifest":{"manifest_version":2,"name":"Picker fixture"},"disable_reasons":[8388608,2]}}}}')
+    [IO.File]::WriteAllText($languagePath, 'en')
+    $pickerGui = Start-TestGui 'show-ui' $profileRoot 'data:text/html,mv2-picker'
+    Wait-TestControl $pickerGui 'ProfileExpander'
+    $panel = Find-Control $pickerGui.Id 'ProfileExpander'
+    $panel.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    Wait-TestControl $pickerGui 'ProfilePicker'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $combo = Find-Control $pickerGui.Id 'ProfilePicker'
+        if ($combo -and $combo.Current.IsEnabled) { break }
+        Start-Sleep -Milliseconds 100
+    } while ($timer.Elapsed.TotalSeconds -lt 15)
+    if (!$combo -or !$combo.Current.IsEnabled) { throw 'The profile picker did not finish loading.' }
+    Select-TestChoice $pickerGui $combo 'Profile 2'
+    Assert-ControlText $pickerGui 'ProfileSummary' 'Profiles: 1 · Recorded MV2 entries: 1'
+    Select-TestChoice $pickerGui (Find-Control $pickerGui.Id 'LanguageComboBox') 'Русский'
+    Assert-ControlText $pickerGui 'ProfileSummary' 'Профилей: 1 · Записей MV2: 1'
+    Assert-ControlText $pickerGui 'CopyReportButton' 'Копировать отчёт'
+    Assert-ControlText $pickerGui 'ProfileHint' 'только к выбранному профилю'
+    Assert-ControlText $pickerGui 'HeroTitleText' 'Поддержка Manifest V2'
+    if ([IO.File]::ReadAllText($languagePath).Trim() -ne 'ru') { throw 'Russian was not persisted.' }
+    Write-Host 'PASS: live English to Russian switch translates profile diagnostics and saves ru.'
+    Invoke-TestButton $pickerGui 'ScanProfilesButton'
+    Assert-ControlText $pickerGui 'ProfileSummary' 'Профилей: 1 · Записей MV2: 1'
+    $selected = Find-Control $pickerGui.Id 'ProfileSelectionText'
+    if (!$selected -or $selected.Current.Name -ne 'Profile 2') { throw 'Profile selection did not survive rescan.' }
+    if ([IO.File]::ReadAllText($otherPrefs) -ne '{}') { throw 'A profile scan mutated the other profile.' }
+    Invoke-TestButton $pickerGui 'OpenChromeButton'
+    Assert-GuiExited $pickerGui
+    [void](Assert-BrowserAlive $profileRoot)
+    Assert-PageOpened $profileRoot 'data:text/html,mv2-picker'
+    $roots = @(Get-TestBrowsers)
+    if ($roots.Count -ne 1 -or $roots[0].CommandLine -notmatch 'profile-directory="?Profile 2') {
+        throw 'Open normally did not forward the selected profile to the Chrome root.'
+    }
+    Stop-TestBrowsers
+    Write-Host 'PASS: profile selection survives rescan; normal launch preserves profile, custom root and URL.'
+    $savedGui = Start-TestGui 'show-ui' $profileRoot
+    Assert-ControlText $savedGui 'HeroTitleText' 'Поддержка Manifest V2'
+    Assert-ControlText $savedGui 'CheckUpdateButton' 'Проверить обновления'
+    $savedGui.Kill(); [void]$savedGui.WaitForExit(5000)
+    Write-Host 'PASS: launcher restores Russian on the next startup.'
+    $isolated = Join-Path $testRoot 'explicit profile'
+    $sibling = Join-Path $isolated 'Profile 9'
+    New-Item -ItemType Directory -Path $sibling | Out-Null
+    $sentinel = Join-Path $sibling 'Secure Preferences'
+    [IO.File]::WriteAllText($sentinel, 'invalid sibling must never be parsed')
+    $explicitGui = Start-TestGui 'auto' $isolated 'data:text/html,mv2-explicit' 'Profile 2'
+    Assert-GuiExited $explicitGui
+    [void](Assert-BrowserAlive $isolated)
+    Assert-PageOpened $isolated 'data:text/html,mv2-explicit'
+    if (!(Test-Path -LiteralPath (Join-Path $isolated 'Profile 2')) -or
+        [IO.File]::ReadAllText($sentinel) -ne 'invalid sibling must never be parsed') {
+        throw 'The explicit launch did not isolate profile recovery.'
+    }
+    $reuseGui = Start-TestGui 'auto' $isolated 'data:text/html,mv2-profile-reuse' 'Profile 2'
+    Assert-WindowlessExit $reuseGui
+    Assert-PageOpened $isolated 'data:text/html,mv2-profile-reuse'
+    Stop-TestBrowsers
+    Write-Host 'PASS: profile auto-launch ignores malformed siblings and reuses the session with the requested URL.'
+    if ($ProfilesOnly) { return }
+
     $autoProfile = Join-Path $testRoot 'auto with spaces'
     $autoGui = Start-TestGui 'auto' $autoProfile
     Assert-GuiExited $autoGui
@@ -269,7 +376,7 @@ try
     $settings.Kill(); [void]$settings.WaitForExit(5000)
     Write-Host 'PASS: --show-ui keeps settings accessible while patched Chrome is running.'
 
-    foreach ($language in @(@('vi', 'cache đã xác minh'), @('en', 'verified cache'), @('zh-CN', '缓存已验证')))
+    foreach ($language in @(@('vi', 'cache đã xác minh'), @('en', 'verified cache'), @('zh-CN', '缓存已验证'), @('ru-RU', 'кэш проверен')))
     {
         [System.IO.File]::WriteAllText($languagePath, $language[0])
         $localized = Start-TestGui 'show-ui' $autoProfile
@@ -339,6 +446,8 @@ try
                 $_.CommandLine -and $_.CommandLine.Contains($profile) -and -not $_.CommandLine.Contains('--type=')
             }).ProcessId
             $cancel = Start-TestGui 'auto' $profile
+            Assert-ControlText $cancel 'CloseButton' 'Отмена'
+            Assert-ControlText $cancel 'PrimaryButton' 'Закрыть и перезапустить'
             Invoke-TestButton $cancel 'CloseButton'
             Start-Sleep -Milliseconds 300
             if ($cancel.HasExited -or -not (Get-Process -Id $rootBeforeRestart -ErrorAction SilentlyContinue))
@@ -368,6 +477,8 @@ try
     $forceCancel = Start-TestGui 'auto' $forceProfile
     Invoke-TestButton $forceCancel 'PrimaryButton'
     Wait-TestControl $forceCancel 'ForceCloseDialog'
+    Assert-ControlText $forceCancel 'PrimaryButton' 'Закрыть принудительно'
+    Assert-ControlText $forceCancel 'CloseButton' 'Отмена'
     Invoke-TestButton $forceCancel 'CloseButton'
     Start-Sleep -Milliseconds 300
     if ($background.HasExited -or $forceCancel.HasExited) { throw 'Cancelling force close terminated a process.' }

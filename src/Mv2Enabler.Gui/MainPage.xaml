@@ -16,6 +16,7 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
             <Grid ColumnSpacing="24">
@@ -24,7 +25,7 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel Spacing="7">
-                    <TextBlock x:Name="HeroTitleText" FontSize="30" FontWeight="SemiBold" />
+                    <TextBlock x:Name="HeroTitleText" FontSize="30" FontWeight="SemiBold" TextWrapping="Wrap" />
                     <TextBlock x:Name="HeroSubtitleText"
                                MaxWidth="720"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
@@ -39,6 +40,7 @@
                         <ComboBoxItem Tag="vi" Content="Tiếng Việt" />
                         <ComboBoxItem Tag="en" Content="English" />
                         <ComboBoxItem Tag="zh-CN" Content="简体中文" />
+                        <ComboBoxItem Tag="ru" Content="Русский" />
                     </ComboBox>
                 </StackPanel>
             </Grid>
@@ -126,10 +128,10 @@
                 </Button>
 
                 <StackPanel Orientation="Horizontal" Spacing="10">
-                    <Button Click="RefreshButton_Click">
+                    <Button x:Name="RefreshButton" Click="RefreshButton_Click">
                         <TextBlock x:Name="RefreshButtonText" />
                     </Button>
-                    <Button Click="CreateShortcutButton_Click">
+                    <Button x:Name="CreateShortcutButton" Click="CreateShortcutButton_Click">
                         <TextBlock x:Name="CreateShortcutButtonText" />
                     </Button>
                     <Button x:Name="OpenChromeButton" Click="OpenChromeButton_Click">
@@ -139,26 +141,60 @@
                 <TextBlock x:Name="HintText"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                            TextWrapping="Wrap" />
-                <StackPanel Orientation="Horizontal" Spacing="10">
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
                     <Button x:Name="CheckUpdateButton" Click="CheckUpdateButton_Click">
                         <TextBlock x:Name="CheckUpdateButtonText" />
                     </Button>
-                    <Button x:Name="InstallUpdateButton"
+                    <Button x:Name="InstallUpdateButton" Grid.Column="1"
                             Click="InstallUpdateButton_Click"
                             Visibility="Collapsed"
                             Style="{StaticResource AccentButtonStyle}">
                         <TextBlock x:Name="InstallUpdateButtonText" />
                     </Button>
-                    <TextBlock x:Name="UpdateStatusText"
+                    <TextBlock x:Name="UpdateStatusText" Grid.Column="2"
                                VerticalAlignment="Center"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                TextWrapping="Wrap" />
-                </StackPanel>
+                </Grid>
 
                 <InfoBar x:Name="ResultInfoBar" IsClosable="True" IsOpen="False" />
             </StackPanel>
 
-            <Expander x:Name="TechnicalDetailsExpander" Grid.Row="4" IsExpanded="False">
+            <Expander x:Name="ProfileExpander" Grid.Row="4" HorizontalAlignment="Stretch"
+                      HorizontalContentAlignment="Stretch" Expanding="ProfileExpander_Expanding">
+                <Expander.Header>
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <FontIcon Glyph="&#xE77B;" FontSize="16" />
+                        <TextBlock x:Name="ProfileHeader" FontWeight="SemiBold" />
+                        <TextBlock x:Name="ProfileSelectionText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </Expander.Header>
+                <StackPanel Spacing="12" Padding="0,4,0,8">
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ComboBox x:Name="ProfilePicker" HorizontalAlignment="Stretch"
+                                  SelectionChanged="ProfilePicker_SelectionChanged" />
+                        <Button x:Name="ScanProfilesButton" Grid.Column="1" Click="ScanProfilesButton_Click" />
+                        <Button x:Name="CopyReportButton" Grid.Column="2" Click="CopyReportButton_Click" />
+                    </Grid>
+                    <TextBlock x:Name="SessionSummary" TextWrapping="Wrap" />
+                    <TextBlock x:Name="ProfileHint" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                    <TextBlock x:Name="ProfileSummary" FontWeight="SemiBold" TextWrapping="Wrap" />
+                    <StackPanel x:Name="ProfileRows" Spacing="8" />
+                    <TextBlock x:Name="ReportHint" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                </StackPanel>
+            </Expander>
+
+            <Expander x:Name="TechnicalDetailsExpander" Grid.Row="5" IsExpanded="False">
                 <Border Margin="0,8,0,0" Padding="16" Background="{StaticResource AccentSoftBrush}" CornerRadius="10">
                     <TextBox x:Name="DetailsTextBox"
                              AcceptsReturn="True"

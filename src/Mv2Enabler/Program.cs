@@ -19,6 +19,7 @@ internal static class Program
             return args[0] switch
             {
                 "analyze" => RunAnalyze(args[1..]),
+                "diagnose" => RunDiagnose(args[1..]),
                 "probe" => RunProbe(args[1..]),
                 "launch" => RunLaunch(args[1..]),
                 "smoke-test" => RunSmokeTest(args[1..]),
@@ -30,6 +31,35 @@ internal static class Program
         catch (Exception exception)
         {
             Console.Error.WriteLine($"ERROR: {exception.Message}");
+            return 1;
+        }
+    }
+
+    private static int RunDiagnose(string[] args)
+    {
+        try
+        {
+            ParseCommonOptions(args, out var chrome, out var dll, out _, out _, out var arguments);
+            var selection = ChromeProfileSelection.Parse(arguments);
+            var scan = ProfileDiagnostics.Read(selection);
+            AnalysisReport? report = null;
+            var session = ChromeSessionState.Unknown;
+            try
+            {
+                var installation = ChromeInstallationFinder.Find(chrome, dll);
+                report = AnalysisService.Analyze(installation);
+                session = ProfileDiagnostics.InspectSession(installation, arguments);
+            }
+            catch (Exception error) when (ChromeProcessScope.IsInspectionFailure(error) || error is InvalidDataException)
+            {
+                // A missing Chrome installation must not hide the profile diagnostics.
+            }
+            Console.WriteLine(scan.SupportReport(report, typeof(Program).Assembly.GetName().Version!, session));
+            return report is null || scan.Incomplete || scan.Profiles.Any(p => p.Incomplete) ? 2 : 0;
+        }
+        catch (Exception)
+        {
+            Console.Error.WriteLine("Diagnostic unavailable. Check options and use absolute local directories.");
             return 1;
         }
     }
@@ -228,6 +258,8 @@ internal static class Program
 
     private static int RunUiFunctionalTest(string[] args)
     {
+        var verifyBlocking = args.Contains("--verify-blocking", StringComparer.Ordinal);
+        args = args.Where(arg => arg != "--verify-blocking").ToArray();
         string? extensionPath = null;
         var commonArgs = new List<string>();
         for (var index = 0; index < args.Length; index++)
@@ -265,7 +297,8 @@ internal static class Program
             installation,
             report.Target,
             extensionPath,
-            TimeSpan.FromSeconds(timeoutSeconds));
+            TimeSpan.FromSeconds(timeoutSeconds),
+            verifyBlocking);
         if (json)
         {
             Console.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
@@ -283,6 +316,11 @@ internal static class Program
             Console.WriteLine($"  Extension target URL:   {result.ExtensionTargetUrl ?? "(none)"}");
             Console.WriteLine($"  Restart persisted MV2:  {result.RestartPersistenceVerified}");
             Console.WriteLine($"  Restart target URL:     {result.RestartExtensionTargetUrl ?? "(none)"}");
+            if (verifyBlocking)
+            {
+                Console.WriteLine($"  Initial blocking:       {result.InitialBlocking}");
+                Console.WriteLine($"  Restart blocking:       {result.RestartBlocking}");
+            }
             if (!result.Success)
             {
                 Console.WriteLine($"  Extension manager:      {result.ExtensionManagerState}");
@@ -394,11 +432,12 @@ internal static class Program
         Console.WriteLine();
         Console.WriteLine("Usage:");
         Console.WriteLine("  mv2ctl analyze [--chrome PATH] [--dll PATH] [--json] [--no-cache]");
+        Console.WriteLine("  mv2ctl diagnose [--chrome PATH] [--json] [-- CHROME_PROFILE_ARGS]  (redacted JSON)");
         Console.WriteLine("  mv2ctl probe   [--chrome PATH] [--dll PATH] [--json]  (diagnostic only)");
         Console.WriteLine("  mv2ctl launch  [--chrome PATH] [--timeout SECONDS] [--json] [-- CHROME_ARGS]");
         Console.WriteLine("  mv2ctl smoke-test [--chrome PATH] [--timeout SECONDS] [--json]");
         Console.WriteLine("  mv2ctl functional-test --extension PATH [--chrome PATH] [--timeout SECONDS] [--json]");
-        Console.WriteLine("  mv2ctl functional-ui-test --extension PATH [--chrome PATH] [--timeout SECONDS] [--json]");
+        Console.WriteLine("  mv2ctl functional-ui-test --extension PATH [--verify-blocking] [--chrome PATH] [--timeout SECONDS] [--json]");
         Console.WriteLine();
         Console.WriteLine("The launcher changes a verified MV2 gate patch set in the browser process after chrome.dll loads.");
         Console.WriteLine("It never writes to chrome.dll on disk and refuses to run while Chrome is already open.");

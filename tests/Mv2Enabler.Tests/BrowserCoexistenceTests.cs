@@ -53,9 +53,11 @@ public sealed class BrowserCoexistenceTests
             directory = directory.Parent;
         Assert.NotNull(directory);
         var result = UiFunctionalTestService.Run(installation, report.Target!,
-            Path.Combine(directory.FullName, "test-extension"), TimeSpan.FromSeconds(20));
+            Path.Combine(directory.FullName, "test-extension"), TimeSpan.FromSeconds(20), verifyBlocking: true);
         Assert.True(result.Success, result.Message + "\n" + result.ExtensionManagerState);
         Assert.True(result.RestartPersistenceVerified);
+        Assert.True(result.InitialBlocking?.Passed);
+        Assert.True(result.RestartBlocking?.Passed);
         Assert.True(result.TemporaryProfileRemoved);
         Assert.False(foreign.Process.HasExited);
         Assert.DoesNotContain(foreign.Process.Id, result.PatchedChromeProcessIds);

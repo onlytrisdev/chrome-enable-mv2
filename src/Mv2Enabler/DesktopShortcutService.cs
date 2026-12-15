@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
+using System.Security.Cryptography;
 
 namespace Mv2Enabler;
 
@@ -8,43 +9,87 @@ internal static class DesktopShortcutService
 {
     private const string ShortcutDescription = "Launch Chrome with the Manifest V2 RAM patch";
 
-    public static string CreateForLauncher(string executablePath)
+    private const string BaseName = "Chrome MV2 Launcher";
+
+    public static string CreateForLauncher(string executablePath, ChromeProfileSelection? selection = null) =>
+        CreateIn(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), executablePath, selection);
+
+    internal static string CreateIn(string desktop, string executablePath, ChromeProfileSelection? selection)
     {
-        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
         if (string.IsNullOrWhiteSpace(desktop))
         {
             throw new DirectoryNotFoundException("The Desktop folder could not be found.");
         }
 
-        var shortcutPath = Path.Combine(desktop, "Chrome MV2 Launcher.lnk");
-        if (File.Exists(shortcutPath) && !IsOwnedShortcut(shortcutPath))
+        var name = BaseName;
+        var arguments = "--auto-launch";
+        if (selection is not null && (selection.CustomRoot || selection.DirectoryName is not null))
         {
-            throw new IOException("A different shortcut already uses the Chrome MV2 Launcher name on the Desktop.");
+            var switches = new List<string>();
+            if (selection.CustomRoot) switches.Add("--user-data-dir=" + selection.Root);
+            if (selection.DirectoryName is { } profile)
+            {
+                if (!ChromeProfileSelection.IsProfileName(profile)) throw new ArgumentException("Invalid profile folder.");
+                switches.Add("--profile-directory=" + profile);
+                name += " - " + profile;
+            }
+            if (selection.CustomRoot)
+            {
+                var hash = SHA256.HashData(Encoding.UTF8.GetBytes(selection.Root.ToUpperInvariant()));
+                name += " - " + Convert.ToHexString(hash)[..12];
+            }
+            arguments += " -- " + string.Join(' ', switches.Select(ChromeDebugLauncher.QuoteArgument));
+        }
+        var shortcutPath = Path.Combine(desktop, name + ".lnk");
+        if (File.Exists(shortcutPath) && (File.GetAttributes(shortcutPath).HasFlag(FileAttributes.ReparsePoint) ||
+            !IsOwnedShortcut(shortcutPath)))
+        {
+            throw new IOException($"A different shortcut already uses the name '{name}'.");
         }
 
-        Create(shortcutPath, executablePath, "--auto-launch");
+        Create(shortcutPath, executablePath, arguments);
         return shortcutPath;
     }
 
-    internal static bool IsOwnedShortcut(string shortcutPath)
+    internal static void RetargetProfiles(string desktop, string previousExecutable, string updatedExecutable)
+    {
+        foreach (var path in Directory.EnumerateFiles(desktop, BaseName + " - *.lnk"))
+        {
+            if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) continue;
+            var link = ReadShortcut(path);
+            if (link is not null && link.Value.Target.Equals(previousExecutable, StringComparison.OrdinalIgnoreCase) &&
+                link.Value.Arguments.StartsWith("--auto-launch -- ", StringComparison.Ordinal))
+                Create(path, updatedExecutable, link.Value.Arguments);
+        }
+    }
+
+    internal static bool IsOwnedShortcut(string shortcutPath) => ReadShortcut(shortcutPath) is not null;
+
+    internal static (string Target, string Arguments)? ReadShortcut(string shortcutPath)
     {
         var linkObject = Activator.CreateInstance(Type.GetTypeFromCLSID(
             new Guid("00021401-0000-0000-C000-000000000046"))!);
         if (linkObject is null)
         {
-            return false;
+            return null;
         }
 
         try
         {
             ((IPersistFile)linkObject).Load(shortcutPath, 0);
             var description = new StringBuilder(256);
-            ((IShellLinkW)linkObject).GetDescription(description, description.Capacity);
-            return string.Equals(description.ToString(), ShortcutDescription, StringComparison.Ordinal);
+            var link = (IShellLinkW)linkObject;
+            link.GetDescription(description, description.Capacity);
+            if (!string.Equals(description.ToString(), ShortcutDescription, StringComparison.Ordinal)) return null;
+            var target = new StringBuilder(32768);
+            var arguments = new StringBuilder(32768);
+            link.GetPath(target, target.Capacity, IntPtr.Zero, 4);
+            link.GetArguments(arguments, arguments.Capacity);
+            return (target.ToString(), arguments.ToString());
         }
         catch (COMException)
         {
-            return false;
+            return null;
         }
         finally
         {
@@ -90,14 +135,14 @@ internal static class DesktopShortcutService
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IShellLinkW
     {
-        void GetPath(IntPtr file, int maximum, IntPtr findData, uint flags);
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int maximum, IntPtr findData, uint flags);
         void GetIDList(out IntPtr idList);
         void SetIDList(IntPtr idList);
         void GetDescription([MarshalAs(UnmanagedType.LPWStr)] StringBuilder description, int maximum);
         void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string description);
         void GetWorkingDirectory(StringBuilder directory, int maximum);
         void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string directory);
-        void GetArguments(StringBuilder arguments, int maximum);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder arguments, int maximum);
         void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
         void GetHotkey(out short hotkey);
         void SetHotkey(short hotkey);

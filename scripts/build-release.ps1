@@ -45,6 +45,11 @@ Get-ChildItem -Path $guiPublish, $cliPublish -Filter "*.pdb" -File | Remove-Item
 Copy-Item (Join-Path $projectRoot "README.vi.md") (Join-Path $guiPublish "README.vi.md") -Force
 Copy-Item (Join-Path $projectRoot "README.md") (Join-Path $guiPublish "README.md") -Force
 Copy-Item (Join-Path $projectRoot "SECURITY.md") (Join-Path $guiPublish "SECURITY.md") -Force
+$fixture = New-Item -ItemType Directory -Force -Path (Join-Path $cliPublish "test-extension")
+foreach ($name in @("manifest.json", "background.js", "content.js"))
+{
+    Copy-Item -LiteralPath (Join-Path $projectRoot "test-extension\$name") -Destination $fixture.FullName
+}
 Copy-Item (Join-Path $projectRoot "README.vi.md") (Join-Path $cliPublish "README.vi.md") -Force
 Copy-Item (Join-Path $projectRoot "README.md") (Join-Path $cliPublish "README.md") -Force
 Copy-Item (Join-Path $projectRoot "SECURITY.md") (Join-Path $cliPublish "SECURITY.md") -Force

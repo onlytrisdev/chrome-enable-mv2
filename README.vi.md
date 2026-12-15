@@ -15,10 +15,28 @@ Phiên bản `3.13.0` thay bước tìm startup theo byte-pattern bằng kiểm 
 - DLL mới được quét bằng bộ giải mã/kiểm chứng cục bộ. Những lần mở sau chỉ dùng cache nếu SHA-256 toàn bộ DLL, file ngôn ngữ và các byte gốc cần patch đều khớp.
 - Cache ở `%LOCALAPPDATA%\ChromeMv2Launcher\analysis-cache`, được Windows DPAPI bảo vệ theo user và ghi thay thế nguyên tử. Cache hỏng, không tương thích hoặc không truy cập được sẽ được bỏ qua để phân tích lại; không cache kết quả thất bại/file đã sửa trên đĩa.
 - DLL, file ngôn ngữ hoặc engine thay đổi sẽ phân tích lại. Không chỉ dựa vào kích thước/thời gian file. Ngay trước launch, DLL được kiểm tra hash và giữ handle đọc để từ chối kết quả GUI đã cũ.
-- GUI Việt/Anh/Trung hiển thị đang dùng cache hay vừa tự tìm offset. CLI JSON có `CacheHit`, `AnalysisMilliseconds`; lệnh `mv2ctl analyze --no-cache --json` buộc tìm lại mà không đọc/ghi cache.
+- GUI Việt/Anh/Trung/Nga hiển thị đang dùng cache hay vừa tự tìm offset. CLI JSON có `CacheHit`, `AnalysisMilliseconds`; lệnh `mv2ctl analyze --no-cache --json` buộc tìm lại mà không đọc/ghi cache.
 - Cache offset độc lập với kiểm tra cập nhật ứng dụng trên GitHub. Cache giúp bỏ qua quét mã máy, không bỏ qua bước kiểm tra release ngắn lúc mở app.
 
 Xem [giới hạn engine và bằng chứng kiểm thử](docs/automatic-offsets.md).
+
+## Chọn hồ sơ và kiểm tra MV2
+
+1. Mở **Hồ sơ Chrome và MV2**. Launcher chỉ quét khi mở mục này hoặc khi yêu cầu quét lại, không quét liên tục.
+2. Chọn thư mục như `Profile 2` rồi bấm mở bình thường, mở với MV2 hoặc tạo lối tắt. Tùy chọn **Để Chrome chọn** giữ cách mở cũ và kiểm tra khôi phục trên tất cả hồ sơ hợp lệ. Chọn đích danh một hồ sơ chỉ khôi phục hồ sơ đó. Nếu xác nhận khởi động lại Chrome, mọi cửa sổ dùng chung phiên vẫn có thể bị đóng.
+3. Bấm **Quét lại** sau khi thay đổi tiện ích. Trạng thái phiên Chrome và lý do vô hiệu hóa đã lưu là hai thông tin riêng. Không có lý do vô hiệu hóa không chứng minh tiện ích đang chạy.
+4. Khi cần báo lỗi, bấm **Sao chép báo cáo**. JSON chỉ chứa phiên bản, trạng thái và số lượng; không có đường dẫn, tên hồ sơ, tên hay ID tiện ích hoặc URL. Không có dữ liệu nào tự gửi đi. Mục chi tiết kỹ thuật và `analyze --json` vẫn có thể chứa đường dẫn riêng tư.
+
+Quét chỉ đọc `Secure Preferences` và bổ sung các mục không trùng từ `Preferences`; bỏ qua thư mục hồ sơ liên kết. File lỗi hoặc bị khóa được đánh dấu chưa đầy đủ. Mục thiếu phiên bản manifest và không có lý do chặn manifest không được tính là MV2. Lối tắt chỉ lưu thư mục dữ liệu và hồ sơ đã chỉ định, không lưu URL hoặc cờ debug. Lối tắt theo hồ sơ có hậu tố riêng cho từng thư mục dữ liệu tùy chỉnh và được trỏ sang bản mới khi cập nhật trong ứng dụng.
+
+```powershell
+.\ChromeMv2Launcher.exe --show-ui -- "--profile-directory=Profile 2"
+.\mv2ctl.exe diagnose --json -- "--user-data-dir=E:\Chrome lab" "--profile-directory=Profile 2"
+```
+
+Dùng đường dẫn tuyệt đối cho thư mục dữ liệu; tên hồ sơ phải là một thư mục con trực tiếp. Mã thoát `diagnose`: 0 = báo cáo đầy đủ (xem trường `Analysis` để biết tương thích), 2 = dữ liệu chưa đầy đủ hoặc không phân tích được Chrome, 1 = tham số lỗi hoặc không tạo được báo cáo.
+
+Để kiểm tra chặn request thực tế, đóng Chrome rồi chạy `mv2ctl functional-ui-test --extension .\test-extension --verify-blocking --json` với tiện ích mẫu đi kèm. Bài test yêu cầu trang đối chứng trên máy mở bình thường, Chrome báo chặn đúng URL thử nghiệm, tiện ích MV2 ghi nhận đúng URL và server cục bộ không nhận request bị chặn. Cả hai lượt trước và sau khi khởi động lại đều phải đạt. Dùng `scripts/test-gui-launch.ps1 -ProfilesOnly` để kiểm tra luồng chọn hồ sơ bằng dữ liệu tạm. Chạy `scripts/test-profile-cli.ps1 -WithBrowser` để kiểm tra ẩn dữ liệu và so sánh với tiện ích đối chứng vẫn quan sát request nhưng không hủy. Có thể chỉ định đường dẫn EXE bằng `-LauncherPath` hoặc `-CliPath`.
 
 ## GUI WinUI 3 (khuyên dùng)
 
@@ -38,7 +56,7 @@ Mỗi lần chạy EXE GUI đều thử kiểm tra bản mới trên GitHub, t�
 
 Khi Chrome đã mở và không tìm thấy bản launcher mới, cả shortcut lẫn EXE đều kiểm tra toàn bộ byte patch trong tiến trình browser gốc. Chỉ phiên đã vá đầy đủ và cùng thư mục dữ liệu mới được dùng lại. Công cụ phân tích đúng `chrome.dll` đang nạp; không dùng lại hay sửa phiên chưa vá, vá thiếu, không đọc được hoặc không hỗ trợ. URL và tham số profile được chuyển tiếp dù có hoặc không có `--`. Dùng `ChromeMv2Launcher.exe --show-ui` để chủ động mở cài đặt/cập nhật.
 
-GUI hỗ trợ `Tiếng Việt`, `English` và `简体中文`. Lần chạy đầu ứng dụng tự chọn theo ngôn ngữ Windows, sau đó ghi nhớ lựa chọn tại `%LOCALAPPDATA%\ChromeMv2Launcher\language.txt`.
+GUI hỗ trợ `Tiếng Việt`, `English`, `简体中文` và `Русский`. Lần chạy đầu ứng dụng tự chọn theo ngôn ngữ Windows, sau đó ghi nhớ lựa chọn tại `%LOCALAPPDATA%\ChromeMv2Launcher\language.txt`.
 
 Tùy chọn **Đóng và mở lại Chrome chưa vá** mặc định tắt. Bật trong GUI (`--show-ui` nếu Chrome đã vá đang chạy); ứng dụng ghi nhớ lựa chọn cho cả shortcut. Mỗi lần restart đều hỏi xác nhận, mặc định chọn Hủy. Công cụ chỉ đóng phiên đã xác minh đầy đủ byte gốc, đúng file Chrome, người dùng/phiên Windows và thư mục dữ liệu; không đóng phiên vá thiếu, không đọc được, không hỗ trợ hoặc không liên quan. Trước hết thử đóng cửa sổ bình thường. Chrome chạy nền hoặc chưa chịu thoát cần xác nhận **Buộc đóng** riêng, vì nội dung chưa lưu có thể mất. Hủy không buộc đóng tiến trình. Mọi cửa sổ/profile cùng một phiên browser sẽ bị ảnh hưởng. Xác nhận gắn với PID và thời điểm tạo tiến trình; Chrome trên đĩa được phân tích trước khi đóng và trước khi mở lại. Luồng launch cuối vẫn yêu cầu không còn tiến trình Chrome.
 

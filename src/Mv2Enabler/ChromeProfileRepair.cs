@@ -31,13 +31,14 @@ internal static class ChromeProfileRepair
         ChromeInstallation installation,
         IReadOnlyList<string> chromeArguments)
     {
-        var userDataDirectory = ResolveUserDataDirectory(chromeArguments);
+        var selection = ChromeProfileSelection.Parse(chromeArguments);
+        var userDataDirectory = selection.Root;
         if (!Directory.Exists(userDataDirectory))
         {
             return new ProfileRepairResult(userDataDirectory, 0, 0, 0, [], []);
         }
 
-        var profiles = Directory.EnumerateDirectories(userDataDirectory)
+        var profiles = selection.ProfileDirectories()
             .Select(directory => new
             {
                 Directory = directory,
@@ -50,6 +51,8 @@ internal static class ChromeProfileRepair
         var documents = new List<ProfileDocument>();
         foreach (var profile in profiles)
         {
+            if (File.GetAttributes(profile.SecurePreferences).HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("Cannot recover linked Chrome preferences.");
             var root = JsonNode.Parse(File.ReadAllText(profile.SecurePreferences))?.AsObject()
                 ?? throw new InvalidDataException($"Secure Preferences is not a JSON object: {profile.SecurePreferences}");
             var affectedIds = FindAffectedExtensionIds(root);
@@ -417,30 +420,6 @@ internal static class ChromeProfileRepair
                 File.Delete(temporaryPath);
             }
         }
-    }
-
-    private static string ResolveUserDataDirectory(IReadOnlyList<string> chromeArguments)
-    {
-        for (var index = 0; index < chromeArguments.Count; index++)
-        {
-            const string prefix = "--user-data-dir=";
-            if (chromeArguments[index].StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            {
-                return Path.GetFullPath(chromeArguments[index][prefix.Length..]);
-            }
-
-            if (string.Equals(chromeArguments[index], "--user-data-dir", StringComparison.OrdinalIgnoreCase) &&
-                index + 1 < chromeArguments.Count)
-            {
-                return Path.GetFullPath(chromeArguments[index + 1]);
-            }
-        }
-
-        return Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Google",
-            "Chrome",
-            "User Data");
     }
 
     private static string GetMachineId()

@@ -261,22 +261,12 @@ internal static class RunningChromeSession
             .Any(argument => argument.Equals("type", StringComparison.OrdinalIgnoreCase) ||
                 argument.StartsWith("type=", StringComparison.OrdinalIgnoreCase));
 
-    private static string SwitchText(string argument) => argument.StartsWith("--", StringComparison.Ordinal)
+    internal static string SwitchText(string argument) => argument.StartsWith("--", StringComparison.Ordinal)
         ? argument[2..] : argument.StartsWith('-') || argument.StartsWith('/') ? argument[1..] : "";
 
     internal static string? UserDataDirectory(IReadOnlyList<string> arguments)
     {
-        string? directory = null;
-        for (var index = 0; index < arguments.Count; index++)
-        {
-            var argument = arguments[index];
-            if (argument == "--") break;
-            argument = SwitchText(argument);
-            if (argument.StartsWith("user-data-dir=", StringComparison.OrdinalIgnoreCase))
-                directory = argument["user-data-dir=".Length..];
-            else if (argument.Equals("user-data-dir", StringComparison.OrdinalIgnoreCase))
-                directory = ++index < arguments.Count ? arguments[index] : "";
-        }
+        var directory = ChromeProfileSelection.ReadSwitch(arguments, "user-data-dir");
         directory ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Google", "Chrome", "User Data");
         // The other process's working directory is unknown; relative paths cannot prove a match.

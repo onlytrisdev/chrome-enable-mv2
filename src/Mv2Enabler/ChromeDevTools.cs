@@ -7,6 +7,8 @@ namespace Mv2Enabler;
 
 internal sealed record DevToolsTarget(string? Id, string? Type, string? Title, string? Url, string? WebSocketDebuggerUrl);
 
+internal sealed class DevToolsContextLostException(string message) : InvalidOperationException(message);
+
 internal static class ChromeDevTools
 {
     public static int WaitForPort(string profilePath, Process process, TimeSpan timeout)
@@ -78,9 +80,9 @@ internal static class ChromeDevTools
         });
     }
 
-    public static void Navigate(string webSocketDebuggerUrl, string url)
+    public static JsonElement Navigate(string webSocketDebuggerUrl, string url)
     {
-        _ = SendCommand(webSocketDebuggerUrl, "Page.navigate", new { url });
+        return SendCommand(webSocketDebuggerUrl, "Page.navigate", new { url }).GetProperty("result");
     }
 
     public static JsonElement Evaluate(string webSocketDebuggerUrl, string expression)
@@ -95,8 +97,9 @@ internal static class ChromeDevTools
 
     private static JsonElement SendCommand(string webSocketDebuggerUrl, string method, object parameters)
     {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var socket = new ClientWebSocket();
-        socket.ConnectAsync(new Uri(webSocketDebuggerUrl), CancellationToken.None).GetAwaiter().GetResult();
+        socket.ConnectAsync(new Uri(webSocketDebuggerUrl), timeout.Token).GetAwaiter().GetResult();
         var request = JsonSerializer.Serialize(new
         {
             id = 1,
@@ -104,13 +107,13 @@ internal static class ChromeDevTools
             @params = parameters
         });
         var requestBytes = Encoding.UTF8.GetBytes(request);
-        socket.SendAsync(requestBytes, WebSocketMessageType.Text, true, CancellationToken.None).GetAwaiter().GetResult();
+        socket.SendAsync(requestBytes, WebSocketMessageType.Text, true, timeout.Token).GetAwaiter().GetResult();
 
         var buffer = new byte[16 * 1024];
         using var response = new MemoryStream();
         while (true)
         {
-            var received = socket.ReceiveAsync(buffer, CancellationToken.None).GetAwaiter().GetResult();
+            var received = socket.ReceiveAsync(buffer, timeout.Token).GetAwaiter().GetResult();
             response.Write(buffer, 0, received.Count);
             if (!received.EndOfMessage)
             {
@@ -122,7 +125,10 @@ internal static class ChromeDevTools
             {
                 if (document.RootElement.TryGetProperty("error", out var error))
                 {
-                    throw new InvalidOperationException($"DevTools Runtime.evaluate failed: {error}");
+                    if (error.TryGetProperty("message", out var message) &&
+                        message.GetString() is "Execution context was destroyed." or "Cannot find context with specified id")
+                        throw new DevToolsContextLostException($"{method}: {message.GetString()}");
+                    throw new InvalidOperationException($"DevTools {method} failed: {error}");
                 }
 
                 if (document.RootElement.TryGetProperty("result", out var result) &&

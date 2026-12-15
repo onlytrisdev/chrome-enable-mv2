@@ -22,6 +22,7 @@ public sealed partial class MainPage : Page
     private ChromeInstallation? _installation;
     private AnalysisReport? _analysis;
     private ReleaseUpdate? _availableUpdate;
+    private (string Key, object[] Arguments)? _updateStatus;
     private bool _busy;
     private bool _analysisFailed;
     private bool _checkingUpdate;
@@ -45,9 +46,10 @@ public sealed partial class MainPage : Page
         _processTimer.Start();
         _availableUpdate = App.StartupUpdate.Update;
         InstallUpdateButton.Visibility = _availableUpdate is null ? Visibility.Collapsed : Visibility.Visible;
-        UpdateStatusText.Text = _availableUpdate is not null
-            ? T("UpdateAvailable", _availableUpdate.Version)
-            : App.StartupUpdate.Error is { } error ? T("UpdateCheckFailed", error) : string.Empty;
+        if (_availableUpdate is not null)
+            SetUpdateStatus("UpdateAvailable", _availableUpdate.Version);
+        else if (App.StartupUpdate.Error is { } error)
+            SetUpdateStatus("UpdateCheckFailed", error);
         if (App.AutoLaunchRequested)
         {
             OpenExtensionsCheckBox.IsChecked = false;
@@ -74,7 +76,11 @@ public sealed partial class MainPage : Page
 
     private void MainPage_Unloaded(object sender, RoutedEventArgs e) => _processTimer.Stop();
 
-    private async void RefreshButton_Click(object sender, RoutedEventArgs e) => await AnalyzeAsync();
+    private async void RefreshButton_Click(object sender, RoutedEventArgs e)
+    {
+        await AnalyzeAsync();
+        if (ProfileExpander.IsExpanded) await ScanProfilesAsync();
+    }
 
     private void LanguageComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -157,14 +163,15 @@ public sealed partial class MainPage : Page
 
         var selectedInstallation = _installation;
         IReadOnlyList<string> chromeArguments = OpenExtensionsCheckBox.IsChecked == true
-            ? [.. App.ChromeArguments, "chrome://extensions/"]
-            : App.ChromeArguments;
+            ? [.. _chromeArguments, "chrome://extensions/"]
+            : _chromeArguments;
 
         SetBusy(true);
         ResultInfoBar.IsOpen = false;
         var launched = false;
         try
         {
+            _ = ChromeProfileSelection.Parse(chromeArguments);
             var inspection = await Task.Run(() => RunningChromeSession.Inspect(selectedInstallation, chromeArguments));
             if (inspection.State != ChromeSessionState.NoChrome)
             {
@@ -322,7 +329,8 @@ public sealed partial class MainPage : Page
         {
             var executable = Environment.ProcessPath
                 ?? throw new InvalidOperationException("The launcher path is unavailable.");
-            var path = await Task.Run(() => DesktopShortcutService.CreateForLauncher(executable));
+            var selection = ChromeProfileSelection.Parse(_chromeArguments);
+            var path = await Task.Run(() => DesktopShortcutService.CreateForLauncher(executable, selection));
             ShowMessage(InfoBarSeverity.Success, T("ShortcutCreated"), path);
         }
         catch (Exception exception)
@@ -337,7 +345,7 @@ public sealed partial class MainPage : Page
         {
             var chrome = _installation?.ExecutablePath ?? ChromeInstallationFinder.Find().ExecutablePath;
             var startInfo = new ProcessStartInfo(chrome) { UseShellExecute = true };
-            foreach (var argument in App.ChromeArguments)
+            foreach (var argument in _chromeArguments)
             {
                 startInfo.ArgumentList.Add(argument);
             }
@@ -350,10 +358,13 @@ public sealed partial class MainPage : Page
         }
     }
 
-    private async void CheckUpdateButton_Click(object sender, RoutedEventArgs e) =>
-        await CheckUpdateAsync(showCurrentStatus: true);
+    private void SetUpdateStatus(string key, params object[] arguments)
+    {
+        _updateStatus = (key, arguments);
+        UpdateStatusText.Text = T(key, arguments);
+    }
 
-    private async Task CheckUpdateAsync(bool showCurrentStatus)
+    private async void CheckUpdateButton_Click(object sender, RoutedEventArgs e)
     {
         if (_checkingUpdate || _installingUpdate)
         {
@@ -362,20 +373,21 @@ public sealed partial class MainPage : Page
 
         _checkingUpdate = true;
         CheckUpdateButton.IsEnabled = false;
-        UpdateStatusText.Text = T("CheckingUpdates");
+        SetUpdateStatus("CheckingUpdates");
         try
         {
             var version = typeof(App).Assembly.GetName().Version
                 ?? throw new InvalidOperationException("The launcher version is unavailable.");
             _availableUpdate = await ReleaseUpdateService.CheckAsync(version);
             InstallUpdateButton.Visibility = _availableUpdate is null ? Visibility.Collapsed : Visibility.Visible;
-            UpdateStatusText.Text = _availableUpdate is null
-                ? (showCurrentStatus ? T("UpToDate") : string.Empty)
-                : T("UpdateAvailable", _availableUpdate.Version);
+            if (_availableUpdate is null)
+                SetUpdateStatus("UpToDate");
+            else
+                SetUpdateStatus("UpdateAvailable", _availableUpdate.Version);
         }
         catch (Exception exception)
         {
-            UpdateStatusText.Text = showCurrentStatus ? T("UpdateCheckFailed", exception.Message) : string.Empty;
+            SetUpdateStatus("UpdateCheckFailed", exception.Message);
         }
         finally
         {
@@ -392,25 +404,33 @@ public sealed partial class MainPage : Page
         }
 
         _installingUpdate = true;
+        UpdateProfileControls();
         InstallUpdateButton.IsEnabled = false;
         CheckUpdateButton.IsEnabled = false;
         RestartUnpatchedCheckBox.IsEnabled = false;
         LaunchButton.IsEnabled = false;
-        UpdateStatusText.Text = T("InstallingUpdate", _availableUpdate.Version);
+        SetUpdateStatus("InstallingUpdate", _availableUpdate.Version);
         try
         {
             var executable = await ReleaseUpdateService.InstallAsync(_availableUpdate);
-            await Task.Run(() => DesktopShortcutService.CreateForLauncher(executable));
+            await Task.Run(() =>
+            {
+                DesktopShortcutService.CreateForLauncher(executable);
+                if (Environment.ProcessPath is { } previous)
+                    DesktopShortcutService.RetargetProfiles(
+                        Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), previous, executable);
+            });
             Process.Start(new ProcessStartInfo(executable) { UseShellExecute = true });
             Application.Current.Exit();
         }
         catch (Exception exception)
         {
-            UpdateStatusText.Text = T("UpdateInstallFailed", exception.Message);
+            SetUpdateStatus("UpdateInstallFailed", exception.Message);
         }
         finally
         {
             _installingUpdate = false;
+            UpdateProfileControls();
             InstallUpdateButton.IsEnabled = true;
             CheckUpdateButton.IsEnabled = true;
             UpdateProcessState();
@@ -436,6 +456,7 @@ public sealed partial class MainPage : Page
     private void SetBusy(bool busy)
     {
         _busy = busy;
+        UpdateProfileControls();
         BusyRing.IsActive = busy;
         if (busy)
         {
@@ -490,8 +511,11 @@ public sealed partial class MainPage : Page
         OpenChromeButtonText.Text = T("OpenChromeNormally");
         CheckUpdateButtonText.Text = T("CheckUpdates");
         InstallUpdateButtonText.Text = T("InstallUpdate");
+        if (_updateStatus is { } status)
+            UpdateStatusText.Text = T(status.Key, status.Arguments);
         HintText.Text = T("Hint");
         TechnicalDetailsExpander.Header = T("TechnicalDetails");
+        ApplyProfileLanguage();
 
         if (_busy)
         {

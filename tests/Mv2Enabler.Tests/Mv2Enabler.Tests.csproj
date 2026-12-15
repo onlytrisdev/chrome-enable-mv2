@@ -19,5 +19,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Mv2Enabler\Mv2Enabler.csproj" />
+    <Compile Include="..\..\src\Mv2Enabler.Gui\LocalizationService.cs" Link="LocalizationService.cs" />
   </ItemGroup>
 </Project>
