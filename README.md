@@ -4,6 +4,8 @@
 
 If Chrome previously persisted the MV2-only disable reason (`8388608`), `launch` removes only that reason before startup, preserves unrelated disable reasons, and restamps Chrome's protected preferences. It creates a one-time `Secure Preferences.mv2ctl.bak` backup.
 
+**Version `3.16.0` adds Chrome profile selection, per-profile shortcuts, and Russian localization.** Open **Chrome profiles and MV2** to inspect saved disable reasons and copy a redacted support report. The CLI can now verify request blocking before and after a browser restart with the bundled test extension.
+
 **Version `3.15.0` adds full Chrome `159.0.8154.13` support.** Automatic local semantic discovery and legacy rule `v13` now handle Chrome 159's inverted `JLE` manifest-version gates, bitset (`0x10A` + `BT`) type checks including CFG-proven hoisted loop-invariant masks, and unsupported-manifest resource `6905`, while preserving backward compatibility for Chrome 151 through Chrome 158.
 
 Version `3.14.0` fixes [issue #15](https://github.com/onlytrisdev/chrome-enable-mv2/issues/15): Chrome launch blocked while Helium is running. The launcher now identifies the selected browser by its executable path, not just the name `chrome.exe`. Verified unrelated browsers no longer block the GUI or launch/restart checks. Processes whose identity cannot be read remain blockers. See [browser process isolation and test evidence](docs/browser-process-scope.md).

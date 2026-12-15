@@ -4,6 +4,8 @@
 
 Khi Chrome từng lưu lý do vô hiệu hóa MV2 (`8388608`) trong profile, lệnh `launch` sẽ tự gỡ đúng lý do đó trước khi mở trình duyệt, giữ nguyên mọi lý do vô hiệu hóa khác, rồi ký lại `Secure Preferences` bằng cơ chế MAC tương thích với Chrome. Một bản sao lưu một lần được tạo tại `Secure Preferences.mv2ctl.bak`.
 
+**Phiên bản `3.16.0` bổ sung lựa chọn hồ sơ Chrome, lối tắt riêng cho từng hồ sơ và giao diện tiếng Nga.** Mở **Hồ sơ Chrome và MV2** để xem lý do tiện ích bị tắt và sao chép báo cáo đã ẩn thông tin riêng tư. CLI có thể dùng tiện ích mẫu đi kèm để kiểm tra khả năng chặn yêu cầu trước và sau khi khởi động lại Chrome.
+
 **Phiên bản `3.15.0` bổ sung hỗ trợ đầy đủ cho Google Chrome `159.0.8154.13`.** Engine tự tìm offset ngữ nghĩa cục bộ và rule dự phòng `v13` nay hỗ trợ nhánh đảo `JLE`, kiểm tra loại extension bằng bitset (`0x10A` + `BT`) bao gồm mask hoisted đã kiểm chứng CFG/data-flow, và resource báo lỗi `6905`, đồng thời giữ tương thích ngược cho Chrome 151 đến Chrome 158.
 
 Phiên bản `3.14.0` sửa [issue #15](https://github.com/onlytrisdev/chrome-enable-mv2/issues/15): không mở được Chrome khi Helium đang chạy. Launcher nhận diện trình duyệt được chọn theo đường dẫn executable, thay vì chỉ tên `chrome.exe`. Trình duyệt khác đã xác minh danh tính không còn chặn GUI hoặc các bước launch/restart. Tiến trình không đọc được danh tính vẫn bị xem là chưa an toàn để thao tác. Xem [cách cô lập tiến trình và bằng chứng test](docs/browser-process-scope.md).

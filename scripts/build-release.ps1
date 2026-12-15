@@ -1,10 +1,17 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "3.15.0"
+    [string]$Version
 )
 
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
+$props = [xml](Get-Content -LiteralPath (Join-Path $projectRoot "Directory.Build.props") -Raw)
+$projectVersion = [string]$props.Project.PropertyGroup.Version
+if ($projectVersion -notmatch '^\d+\.\d+\.\d+$' -or ($Version -and $Version -ne $projectVersion))
+{
+    throw "Release version must match Directory.Build.props ($projectVersion)."
+}
+$Version = $projectVersion
 $localDotnetDir = Join-Path $projectRoot ".tmp\dotnet-sdk"
 if (Test-Path (Join-Path $localDotnetDir "dotnet.exe")) { $env:DOTNET_ROOT = $localDotnetDir; $env:PATH = "$localDotnetDir;$env:PATH" }
 $artifactRoot = Join-Path $projectRoot "artifacts"
@@ -40,6 +47,14 @@ if ($LASTEXITCODE -ne 0) { throw "GUI publish failed." }
 dotnet publish (Join-Path $projectRoot "src\Mv2Enabler\Mv2Enabler.csproj") `
     -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -o $cliPublish
 if ($LASTEXITCODE -ne 0) { throw "CLI publish failed." }
+
+foreach ($exe in @((Join-Path $guiPublish "ChromeMv2Launcher.exe"), (Join-Path $cliPublish "mv2ctl.exe")))
+{
+    if ([System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersion -ne "$Version.0")
+    {
+        throw "Published executable version does not match $Version : $exe"
+    }
+}
 
 Get-ChildItem -Path $guiPublish, $cliPublish -Filter "*.pdb" -File | Remove-Item -Force
 Copy-Item (Join-Path $projectRoot "README.vi.md") (Join-Path $guiPublish "README.vi.md") -Force
